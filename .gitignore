@@ -1,0 +1,28 @@
+# 签名密钥与口令：绝不入库
+signing/
+*.keystore
+*.jks
+keystore.properties
+
+# 构建产物（走 Release 附件，不进源码仓库）
+build/
+*.apk
+*.aab
+*.zip
+*.idsig
+*.dex
+*.class
+
+# 图标候选稿与本地临时文件
+icon-candidates/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 本地工具与编辑器
+.idea/
+.vscode/
+*.iml
+local.properties
+__pycache__/
