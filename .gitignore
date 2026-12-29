@@ -26,3 +26,9 @@ Thumbs.db
 *.iml
 local.properties
 __pycache__/
+vm-shots*/
+mascot-gen*/
+ref/
+评估与整改方案-*.md
+界面改版设计-*.md
+界面风格-*.md

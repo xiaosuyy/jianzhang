@@ -7,6 +7,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Outline;
@@ -31,9 +35,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.WindowInsets;
-import android.view.animation.DecelerateInterpolator;
+import android.view.animation.PathInterpolator;
 import android.view.inputmethod.EditorInfo;
-import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -66,12 +69,16 @@ public class MainActivity extends Activity {
     // ---------- 基础 ----------
     private Store store;
     private boolean dark;
-    private int tab;                 // 0 物品 1 账号
+    private static final int TAB_HOME = 0, TAB_ITEMS = 1, TAB_ACCOUNT = 2, TAB_SEARCH = 3;
+    private int tab;                 // 0 首页 1 物品 2 账号 3 搜索
     private int sortMode;            // 0 日均 1 总价 2 购买新 3 持有久
     private int filterMode;          // 0 全部 1..4 对应四种方式
     private int statusMode;          // 物品状态筛选 0 全部 1 在用 2 已退役
+    private String categoryFilter = ""; // 物品分类筛选，空=全部
     private String searchText = "";
-    private final String[] searchByTab = {"", ""};
+    private final String[] searchByTab = {"", "", "", ""};
+    private String globalQuery = "";  // 搜索页独立关键词
+    private int searchScope;         // 搜索页范围 0 全部 1 物品 2 账号
     private boolean suppressSearchWatcher;
     private final Runnable searchRefresh = () -> refreshList(false);
     private boolean saving;
@@ -79,18 +86,32 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout content;
+    private LinearLayout headerView;
+    private FrameLayout searchRowView;
+    private LinearLayout filterRowView;
+    private LinearLayout searchHeadView;
+    private ScrollView homeScroll;
+    private LinearLayout homeBox;
+    private boolean homeShownOnce;
+    private LinearLayout searchPage;
+    private EditText globalSearchView;
+    private TextView globalClearBtn;
+    private final TextView[] scopeChips = new TextView[3];
+    private LinearLayout searchResultsBox;
+    private final Runnable globalSearchRefresh = () -> refreshSearchResults();
     private TextView titleView;
     private LinearLayout overviewBox;
     private EditText searchView;
     private TextView sortFilterBtn;
     private TextView statusBtn;
     private TextView countView;
+    private HorizontalScrollView categoryScroll;
+    private LinearLayout categoryRow;
     private ScrollView listScroll;
     private LinearLayout listBox;
     private FrameLayout tabBar;
-    private View tabIndicator;
     private TextView clearSearchBtn;
-    private TextView bannerView;
+    private View bannerView;
     private int bannerSeq;
     private int layerSeq;
     private int closingLayers;
@@ -101,7 +122,10 @@ public class MainActivity extends Activity {
     private int prevOvTab = -1;
     private double prevOvTotal, prevOvDaily;
     private int prevOvCount;
-    private final TextView[] tabViews = new TextView[2];
+    private final LinearLayout[] navSlots = new LinearLayout[4]; // 首页/物品/账号/搜索
+    private final NavIconView[] navIcons = new NavIconView[4];
+    private final TextView[] navLabels = new TextView[4];
+    private View navDot;
 
     private int insetTop, insetBottomNav, insetLeft, insetRight, bottomObstruction;
     // 照片缓存：LRU + 字节上限（旧版满 32 张整表清空会引发重解码卡顿）
@@ -125,54 +149,36 @@ public class MainActivity extends Activity {
     private String pendingExportName;
     private static final String[] SORT_NAMES = {"日均高 → 低", "总价高 → 低", "购买新 → 旧", "持有最久"};
     private static final String[] FILTER_NAMES = {"全部", "QQ", "手机号", "微信", "邮箱"};
-    private static final int[][] TILE_GRADIENTS = {
-            {0xFF2563EB, 0xFF6D28D9}, {0xFFC2410C, 0xFFBE185D}, {0xFF0F766E, 0xFF0369A1},
-            {0xFFB45309, 0xFFC2410C}, {0xFF7C3AED, 0xFFA21CAF}, {0xFF15803D, 0xFF0F766E},
-            {0xFFDC2626, 0xFFC2410C}, {0xFF1D4ED8, 0xFF0369A1}}; // 加深：白字大字母对比度 >=3
+    // 字母瓷砖浅底六色（低饱和，深字；品牌图标保留原色）
+    private static final int[] TILE_TINTS = {
+            0xFFF7E8C3, 0xFFF6DFE3, 0xFFDDEEDD, 0xFFDCE8F5, 0xFFE7DFF2, 0xFFF9E3D3};
+    // 动画曲线：进入标准减速，退出加速（无回弹）
+    private static final PathInterpolator ENTER = new PathInterpolator(0.2f, 0f, 0f, 1f);
+    private static final PathInterpolator EXIT = new PathInterpolator(0.4f, 0f, 1f, 1f);
 
     private int dp(float v) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 getResources().getDisplayMetrics()));
     }
 
-    private int textColor() { return dark ? 0xFFF2F2F7 : 0xFF1C1C1E; }
-    private int dimColor() { return dark ? 0xCCEBEBF5 : 0xCC3C3C43; } // alpha 0.72->0.8：浅色 dim 对比度 4.39->5.4
-    private int accent() { return 0xFF0066D6; } // 按钮底色：白字对比度 5.42（原 #007AFF 仅 4.02）
-    private int accentText() { return dark ? 0xFF409CFF : 0xFF0062CC; } // 蓝字：浅 5.01 / 深 5.77（原 3.47/4.48）
-    private int danger() { return dark ? 0xFFFF6961 : 0xFFD70015; } // 红字：浅 4.65 / 深 5.79（原 3.07/4.80）
+    // ---- 设计 token（v1.19 对照参考图：纯白底 + 浅灰卡 + 近黑字 + 橙只做点缀）----
+    private int bgColor() { return dark ? 0xFF000000 : 0xFFFFFFFF; }
+    private int cardColor() { return dark ? 0xFF1C1C1E : 0xFFF4F4F5; }
+    private int fillColor() { return dark ? 0xFF26262A : 0xFFF4F4F5; }
+    private int fillStrongColor() { return dark ? 0xFF323236 : 0xFFE9E9EB; }
+    private int hairlineColor() { return dark ? 0xFF26262A : 0xFFECECF0; } // 分隔线极淡
+    private int textColor() { return dark ? 0xFFF5F5F5 : 0xFF111111; } // 近黑
+    private int dimColor() { return dark ? 0xFF9B9BA1 : 0xFF6E6E73; } // 辅助灰
+    /** 品牌橙：只给吉祥物/圆点等非文字点缀，绝不做主按钮与链接。 */
+    private int accent() { return 0xFFF97316; }
+    /** 橙色文字：浅色深橙保对比度，深色沿用品牌橙。 */
+    private int accentText() { return dark ? 0xFFF97316 : 0xFFC2410C; }
+    private int danger() { return dark ? 0xFFFF6961 : 0xFFD70015; }
+    // 主按钮/选中 chip：浅色黑底白字，深色白底黑字
+    private int selBg() { return dark ? 0xFFF5F5F5 : 0xFF111111; }
+    private int selText() { return dark ? 0xFF111111 : Color.WHITE; }
 
-    /**
-     * 干净白底实色表面（v1.3 设计转向，用户要求背景白、不要硬凑液态玻璃）：
-     * 页面纯白 #FFFFFF，卡片 #F5F5F7，弹层/对话框/底栏纯白+发丝边+轻阴影，
-     * 输入框/chip/次按钮 #F2F2F5。深色：页面近黑灰 #0F0F12，卡片 #1C1C21，
-     * 弹层 #1E1E24，输入/chip #26262E。
-     * 【方形白底条根源】旧版每张卡是半透明玻璃渐变（白 alpha190~238）+
-     * elevation 阴影 + clipToOutline + 白色涟漪遮罩四层叠加，ColorOS 上
-     * 文字行后出现横贯卡片的直角白条。现整栈拆除：表面全实色、无渐变、
-     * 涟漪无遮罩（见 ripple）、卡片不 clipToOutline、TextView 背景强制透明
-     * （见 tv），文字行本身不留任何底色块的来源。
-     * alpha 参数保留作表面层级标记：>=235 弹层，>=220 底栏，>=175 卡片，
-     * 其余输入/chip/次按钮。
-     */
-    private GradientDrawable glass(float radiusDp, int alpha) {
-        int color;
-        if (dark) {
-            color = alpha >= 200 ? 0xFF1E1E24 : alpha >= 140 ? 0xFF1C1C21 : 0xFF26262E;
-        } else {
-            color = alpha >= 220 ? 0xFFFFFFFF : alpha >= 175 ? 0xFFF5F5F7 : 0xFFF2F2F5;
-        }
-        return surface(radiusDp, color);
-    }
-
-    /** 实色圆角表面 + 发丝边。 */
-    private GradientDrawable surface(float radiusDp, int color) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(dp(radiusDp));
-        g.setStroke(Math.max(1, dp(0.7f)), dark ? 0x24FFFFFF : 0xFFE3E3E8);
-        return g;
-    }
-
+    /** 实色圆角填充，无边无影（输入/chip/次按钮/分段轨道）。 */
     private GradientDrawable solid(int color, float radiusDp) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
@@ -180,27 +186,85 @@ public class MainActivity extends Activity {
         return g;
     }
 
-    private RippleDrawable ripple(GradientDrawable bg) {
-        // 无遮罩涟漪：涟漪按内容 drawable 自身形状（实色圆角）裁切。
-        // 旧版白色 mask 与背景共享 ConstantState 曾把卡片改黑（v1.1），
-        // 且白色遮罩层是文字行方形白底条的嫌疑来源之一（v1.2），整层去掉。
-        return new RippleDrawable(android.content.res.ColorStateList.valueOf(
-                dark ? 0x33FFFFFF : 0x1F0066D6), bg, null);
+    private GradientDrawable fillBg(float radiusDp) { return solid(fillColor(), radiusDp); }
+
+    /** chip：选中黑底，未选白底描边（对照参考图）。 */
+    private GradientDrawable chipBg(boolean sel) {
+        if (sel) return solid(selBg(), 999);
+        GradientDrawable g = solid(bgColor(), 999);
+        g.setStroke(Math.max(1, dp(1f)), hairlineColor());
+        return g;
     }
 
-    /** 按压缩放反馈（0.97），与涟漪叠加；系统动画缩放关闭时自动无动画。 */
+    /** 浮层表面：底色 + 发丝描边（只给底栏/弹层/对话框）。 */
+    private GradientDrawable surface(float radiusDp, int color) {
+        GradientDrawable g = solid(color, radiusDp);
+        g.setStroke(Math.max(1, dp(0.7f)), hairlineColor());
+        return g;
+    }
+
+    /** 底部弹层背景：白卡，仅顶部两角 28 圆角，贴底全宽。 */
+    private GradientDrawable sheetBg() {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(bgColor());
+        float r = dp(28);
+        g.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        g.setStroke(Math.max(1, dp(0.7f)), hairlineColor());
+        return g;
+    }
+
+    /** 输入框背景：常态 fill，聚焦 fillStrong + 近黑描边。 */
+    private android.graphics.drawable.StateListDrawable inputBg(float radiusDp) {
+        GradientDrawable focused = solid(fillStrongColor(), radiusDp);
+        focused.setStroke(Math.max(1, dp(1.5f)), textColor());
+        android.graphics.drawable.StateListDrawable sld =
+                new android.graphics.drawable.StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_focused}, focused);
+        sld.addState(new int[]{}, fillBg(radiusDp));
+        return sld;
+    }
+
+    /** 搜索胶囊背景：白卡底，聚焦近黑描边（暖底上靠白色分层）。 */
+    private android.graphics.drawable.StateListDrawable capsuleInputBg() {
+        GradientDrawable focused = solid(fillColor(), 999);
+        focused.setStroke(Math.max(1, dp(1.5f)), textColor());
+        android.graphics.drawable.StateListDrawable sld =
+                new android.graphics.drawable.StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_focused}, focused);
+        sld.addState(new int[]{}, solid(fillColor(), 999));
+        return sld;
+    }
+
+    private RippleDrawable ripple(GradientDrawable bg) {
+        // 无遮罩涟漪：按内容 drawable 自身形状裁切（防共享 ConstantState 改色/白条）。
+        return new RippleDrawable(android.content.res.ColorStateList.valueOf(
+                dark ? 0x33FFFFFF : 0x1A141310), bg, null);
+    }
+
+    /** 1px 发丝分隔线，左缩进与文字对齐。 */
+    private View hairline(int leftInsetDp) {
+        View v = new View(this);
+        v.setBackgroundColor(hairlineColor());
+        v.setTag("hairline");
+        LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        p.leftMargin = dp(leftInsetDp);
+        v.setLayoutParams(p);
+        return v;
+    }
+
+    /** 按压微缩反馈（0.97，100 进 140 出），与涟漪叠加；行不缩放只 ripple。 */
     private void applyPress(View v) {
         android.animation.StateListAnimator sla = new android.animation.StateListAnimator();
         sla.addState(new int[]{android.R.attr.state_pressed},
                 android.animation.ObjectAnimator.ofPropertyValuesHolder(v,
                         android.animation.PropertyValuesHolder.ofFloat("scaleX", 0.97f),
                         android.animation.PropertyValuesHolder.ofFloat("scaleY", 0.97f))
-                        .setDuration(110));
+                        .setDuration(100));
         sla.addState(new int[]{},
                 android.animation.ObjectAnimator.ofPropertyValuesHolder(v,
                         android.animation.PropertyValuesHolder.ofFloat("scaleX", 1f),
                         android.animation.PropertyValuesHolder.ofFloat("scaleY", 1f))
-                        .setDuration(160));
+                        .setDuration(140));
         v.setStateListAnimator(sla);
     }
 
@@ -227,8 +291,15 @@ public class MainActivity extends Activity {
         t.setText(text);
         t.setTextSize(sp);
         t.setTextColor(color);
-        if (semibold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        // 字重分级：大标题真粗体（sans-serif BOLD），其余 semibold 用 medium
+        if (semibold) t.setTypeface(sp >= 20
+                ? Typeface.create("sans-serif", Typeface.BOLD)
+                : Typeface.create("sans-serif-medium", Typeface.NORMAL));
         t.setIncludeFontPadding(false);
+        t.setFontFeatureSettings("tnum"); // 等宽数字，金额对齐不跳动
+        if (sp >= 28) t.setLetterSpacing(-0.01f); // 大标题微负字距，对照参考图
+        // 行距收紧：大标题 1.0（参考图双行问候贴紧），正文 1.25/1.32
+        t.setLineSpacing(0f, sp >= 28 ? 1.0f : sp >= 16 ? 1.25f : 1.32f);
         t.setBackgroundColor(Color.TRANSPARENT); // 文字行不许有底色块（防主题/OEM 默认背景）
         return t;
     }
@@ -243,41 +314,53 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    /** 应用内顶部提示条：浮在所有层之上但不挡底部按钮，上浮淡入、自动消失、不吃点击。 */
+    /** 应用内提示条：无弹层时底部悬浮（底栏上方），有弹层时顶部（不压 footer）。
+     *  撤销条独立通道：普通提示不终结删除撤销，两者可同时存在并互相避让。 */
     private void toast(String msg) {
         if (root == null) return;
         if (bannerView != null && bannerView.getParent() != null) {
             ((ViewGroup) bannerView.getParent()).removeView(bannerView);
         }
         final int seq = ++bannerSeq;
-        TextView b = tv(msg, 14, Color.WHITE, true);
+        TextView b = tv(msg, 13, Color.WHITE, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(solid(dark ? 0xE63A3A44 : 0xE61C1C24, 22));
-        b.setPadding(dp(18), dp(11), dp(18), dp(11));
+        b.setBackground(solid(dark ? 0xFF3A3A3C : 0xFF141310, 999));
+        b.setPadding(dp(16), dp(12), dp(16), dp(12));
+        b.setMinHeight(dp(52));
+        b.setMinimumHeight(dp(52));
         b.setClickable(false);
         b.setFocusable(false);
         b.setElevation(dp(12));
         b.setTranslationZ(dp(24) + (layerSeq + 60) * dp(2)); // 永远在当前所有弹层之上
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        bp.topMargin = Math.max(insetTop, dp(24)) + dp(12);
-        bp.leftMargin = dp(24); bp.rightMargin = dp(24);
+        boolean undoShown = undoBarView != null && undoBarView.getParent() != null;
+        if (layers.isEmpty()) {
+            bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            bp.bottomMargin = insetBottomNav + dp(92) + (undoShown ? dp(60) : 0);
+        } else {
+            bp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            bp.topMargin = Math.max(insetTop, dp(24)) + dp(12);
+        }
+        bp.leftMargin = dp(20); bp.rightMargin = dp(20);
         bannerView = b;
         root.addView(b, bp);
         b.setAlpha(0f);
-        b.setTranslationY(dp(-16));
-        b.animate().alpha(1f).translationY(0).setDuration(220)
-                .setInterpolator(new DecelerateInterpolator()).start();
+        b.setTranslationY(dp(12));
+        b.animate().alpha(1f).translationY(0).setDuration(200)
+                .setInterpolator(ENTER).start();
         b.postDelayed(() -> {
             if (seq != bannerSeq) return;
-            b.animate().alpha(0f).translationY(dp(-12)).setDuration(200)
+            b.animate().alpha(0f).translationY(dp(8)).setDuration(180)
+                    .setInterpolator(EXIT)
                     .withEndAction(() -> {
                         if (b.getParent() != null) ((ViewGroup) b.getParent()).removeView(b);
                         if (bannerView == b) bannerView = null;
                     }).start();
         }, 2000);
     }
+
+    private static String safeStr(String v) { return v == null ? "" : v; }
 
     private long todayEpochDay() {
         Calendar c = Calendar.getInstance();
@@ -296,12 +379,21 @@ public class MainActivity extends Activity {
         store = new Store(this);
         store.load();
         if (savedInstanceState != null) {
-            tab = savedInstanceState.getInt("tab", 0);
-            sortMode = savedInstanceState.getInt("sortMode", 0);
-            filterMode = savedInstanceState.getInt("filterMode", 0);
-            statusMode = savedInstanceState.getInt("statusMode", 0);
-            searchByTab[0] = savedInstanceState.getString("search0", "");
-            searchByTab[1] = savedInstanceState.getString("search1", "");
+            tab = Math.max(0, Math.min(3, savedInstanceState.getInt("tab", 0)));
+            sortMode = Math.max(0, Math.min(3,
+                    savedInstanceState.getInt("sortMode", 0)));
+            filterMode = Math.max(0, Math.min(4,
+                    savedInstanceState.getInt("filterMode", 0)));
+            statusMode = Math.max(0, Math.min(2,
+                    savedInstanceState.getInt("statusMode", 0)));
+            categoryFilter = safeStr(savedInstanceState.getString("categoryFilter", ""));
+            searchByTab[0] = safeStr(savedInstanceState.getString("search0", ""));
+            searchByTab[1] = safeStr(savedInstanceState.getString("search1", ""));
+            searchByTab[2] = safeStr(savedInstanceState.getString("search2", ""));
+            searchByTab[3] = safeStr(savedInstanceState.getString("search3", ""));
+            globalQuery = safeStr(savedInstanceState.getString("globalQuery", ""));
+            searchScope = Math.max(0, Math.min(2,
+                    savedInstanceState.getInt("searchScope", 0)));
             searchText = searchByTab[tab];
         }
         // 旧明文数据首次启动立即迁移加密（失败保留原文件，下次启动再试，不丢数据）
@@ -334,8 +426,13 @@ public class MainActivity extends Activity {
         outState.putInt("sortMode", sortMode);
         outState.putInt("filterMode", filterMode);
         outState.putInt("statusMode", statusMode);
+        outState.putString("categoryFilter", categoryFilter);
         outState.putString("search0", searchByTab[0]);
         outState.putString("search1", searchByTab[1]);
+        outState.putString("search2", searchByTab[2]);
+        outState.putString("search3", searchByTab[3]);
+        outState.putString("globalQuery", globalQuery);
+        outState.putInt("searchScope", searchScope);
     }
 
     /** 清理未被任何物品引用的照片文件（表单中途进程被杀/保存失败残留）。
@@ -382,9 +479,10 @@ public class MainActivity extends Activity {
             }
             if (hadLayers) toast("已切换深色模式，正在编辑的内容请保存后重开查看新配色");
         } else {
-            // 横竖屏：只重排，不丢表单/滚动
+            // 横竖屏：只重排，不丢表单/滚动；导航指示点按新宽重定位
             if (root != null) root.requestLayout();
             for (Layer l : layers) l.overlay.requestLayout();
+            refreshNav(false);
         }
     }
 
@@ -396,7 +494,8 @@ public class MainActivity extends Activity {
         if (root == null) return;
         root.post(() -> {
             // 有弹层时搜索框不许持有焦点；无弹层时用户切后台回来保留搜索焦点
-            if (!layers.isEmpty() && searchView != null && searchView.isFocused()) {
+            if (!layers.isEmpty() && ((searchView != null && searchView.isFocused())
+                    || (globalSearchView != null && globalSearchView.isFocused()))) {
                 parkFocusOnRoot();
             }
         });
@@ -425,7 +524,7 @@ public class MainActivity extends Activity {
 
         bannerView = null;
         root = new FrameLayout(this);
-        root.setBackgroundColor(dark ? 0xFF0F0F12 : 0xFFFFFFFF); // 纯白/近黑灰页面底
+        root.setBackgroundColor(bgColor());
         // 【焦点根源修复】一级界面里唯一的 EditText 是搜索框，Android 会把初始焦点
         // 自动给第一个可聚焦控件，于是没点搜索框光标也在里面、键盘连着它，
         // 打开添加表单后打字仍串进下层搜索框。让 root 本身可停靠焦点并优先于
@@ -441,51 +540,72 @@ public class MainActivity extends Activity {
         root.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 头部：标题 + 添加
+        // 首页（第一屏）：独立滚动容器，与列表页 chrome 按 tab 显隐
+        homeScroll = new ScrollView(this);
+        homeScroll.setVerticalScrollBarEnabled(false);
+        homeBox = new LinearLayout(this);
+        homeBox.setOrientation(LinearLayout.VERTICAL);
+        homeBox.setPadding(dp(20), dp(2), dp(20), dp(110));
+        homeScroll.addView(homeBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams hsp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        hsp.weight = 1;
+        homeScroll.setVisibility(View.GONE);
+        content.addView(homeScroll, hsp);
+
+        // 头部：大标题左，右备份文字按钮 + 黑色圆形 ＋
         LinearLayout header = new LinearLayout(this);
+        headerView = header;
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(20), dp(10), dp(16), dp(4));
-        titleView = tv("物品", 30, textColor(), true);
+        header.setPadding(dp(20), dp(8), dp(20), 0);
+        header.setMinimumHeight(dp(56));
+        titleView = tv("物品", 34, textColor(), true);
         header.addView(titleView, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) titleView.getLayoutParams()).weight = 1;
-        // 备份入口在右上角（不占底栏，底栏只留物品/账号两页签）
-        TextView backupBtn = tv("备份", 14, accentText(), true);
-        backupBtn.setGravity(Gravity.CENTER);
-        backupBtn.setBackground(ripple(glass(20, dark ? 140 : 180)));
-        backupBtn.setPadding(dp(16), dp(13), dp(16), dp(13));
-        backupBtn.setMinHeight(dp(48));
+        // 备份入口在右上角（不进底栏；首页另有快捷入口）
+        TextView backupBtn = textBtn("备份", textColor());
         backupBtn.setContentDescription("备份导出导入");
-        applyPress(backupBtn);
         backupBtn.setOnClickListener(v -> openBackupMenu());
-        LinearLayout.LayoutParams bbp = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        bbp.rightMargin = dp(10);
-        header.addView(backupBtn, bbp);
-        TextView addBtn = tv("＋", 24, Color.WHITE, true);
+        backupBtn.setVisibility(View.GONE); // 入口在概览黑/白胶囊行
+        header.addView(backupBtn, lp(0, 0));
+                TextView addBtn = tv("＋", 24, selText(), true);
         addBtn.setGravity(Gravity.CENTER);
-        addBtn.setBackground(ripple(solid(accent(), 22)));
+        addBtn.setBackground(ripple(solid(selBg(), 999)));
         addBtn.setContentDescription("添加");
         applyPress(addBtn);
         addBtn.setOnClickListener(v -> {
-            if (tab == 0) openItemForm(null); else openAccountForm(null);
+            if (tab == TAB_ACCOUNT) openAccountForm(null); else openItemForm(null);
         });
-        header.addView(addBtn, lp(dp(48), dp(48)));
+        LinearLayout.LayoutParams abp = lp(dp(46), dp(46));
+        abp.leftMargin = dp(8);
+        header.addView(addBtn, abp);
         content.addView(header, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         overviewBox = new LinearLayout(this);
         overviewBox.setOrientation(LinearLayout.VERTICAL);
+        overviewBox.setPadding(dp(20), dp(2), dp(20), 0);
         content.addView(overviewBox, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 搜索胶囊
+        // 搜索胶囊高 52：浅灰全胶囊，左放大镜，右内嵌清除 ×（44 热区）
+        FrameLayout searchRow = new FrameLayout(this);
+        searchRowView = searchRow;
+        ImageView searchIcon = new ImageView(this);
+        searchIcon.setImageResource(R.drawable.ic_search);
+        searchIcon.setColorFilter(dimColor());
+        FrameLayout.LayoutParams sip = new FrameLayout.LayoutParams(dp(21), dp(21));
+        sip.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        sip.leftMargin = dp(16);
+        searchIcon.setClickable(false);
         searchView = new EditText(this);
-        searchView.setHint("搜索");
+        searchView.setHint("搜索物品");
         searchView.setSingleLine(true);
         searchView.setTextSize(16);
         searchView.setTextColor(textColor());
         searchView.setHintTextColor(dimColor());
-        searchView.setBackground(glass(24, dark ? 150 : 190));
-        searchView.setPadding(dp(18), dp(12), dp(18), dp(12));
+        searchView.setBackground(capsuleInputBg()); // 聚焦描边挂在输入框自身才生效
+        searchView.setPadding(dp(44), 0, dp(44), 0);
+        searchView.setFontFeatureSettings("tnum");
         searchView.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchView.setOnEditorActionListener((v, actionId, event) -> {
             // 按键盘「搜索」后收键盘并把焦点还给 root，免得焦点残留在搜索框
@@ -506,9 +626,8 @@ public class MainActivity extends Activity {
                     if (show && clearSearchBtn.getVisibility() != View.VISIBLE) {
                         clearSearchBtn.setVisibility(View.VISIBLE);
                         clearSearchBtn.setAlpha(0f);
-                        clearSearchBtn.setScaleX(0.7f); clearSearchBtn.setScaleY(0.7f);
-                        clearSearchBtn.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                                .setDuration(180).start();
+                        clearSearchBtn.animate().alpha(1f).setDuration(160)
+                                .setInterpolator(ENTER).start();
                     } else if (!show) {
                         clearSearchBtn.setVisibility(View.GONE);
                     }
@@ -518,15 +637,13 @@ public class MainActivity extends Activity {
                 searchView.postDelayed(searchRefresh, 90);
             }
         });
-        LinearLayout searchRow = new LinearLayout(this);
-        searchRow.setOrientation(LinearLayout.HORIZONTAL);
-        searchRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams svp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
-        svp.weight = 1;
-        searchRow.addView(searchView, svp);
-        clearSearchBtn = tv("✕", 15, dimColor(), true);
+        searchRow.addView(searchView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        // 图标必须在输入框之后添加，否则被输入框背景盖住看不见
+        searchRow.addView(searchIcon, sip);
+        clearSearchBtn = tv("×", 18, dimColor(), true);
         clearSearchBtn.setGravity(Gravity.CENTER);
-        clearSearchBtn.setBackground(ripple(glass(20, dark ? 150 : 190)));
+        clearSearchBtn.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
         clearSearchBtn.setContentDescription("清除搜索");
         clearSearchBtn.setVisibility(View.GONE);
         applyPress(clearSearchBtn);
@@ -535,89 +652,275 @@ public class MainActivity extends Activity {
             searchView.setText("");
             refreshList(false);
         });
-        LinearLayout.LayoutParams cbp = lp(dp(48), dp(48));
-        cbp.leftMargin = dp(8);
+        FrameLayout.LayoutParams cbp = new FrameLayout.LayoutParams(dp(44), dp(52));
+        cbp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         searchRow.addView(clearSearchBtn, cbp);
-        content.addView(searchRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 16, 10, 16, 0));
+        content.addView(searchRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT, dp(52), 20, 12, 20, 0));
 
-        // 排序/筛选按钮 + 计数
+        // 筛选文字行高 44：左文字按钮，右计数（不做药丸）
         LinearLayout row = new LinearLayout(this);
+        filterRowView = row;
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(10), dp(16), dp(2));
-        sortFilterBtn = tv("", 14, accentText(), true);
-        sortFilterBtn.setBackground(ripple(glass(18, dark ? 140 : 180)));
-        sortFilterBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        sortFilterBtn.setMinHeight(dp(48));
+        row.setPadding(dp(20), 0, dp(20), 0);
+        row.setMinimumHeight(dp(40));
+        sortFilterBtn = tv("", 13, textColor(), true);
+        sortFilterBtn.setGravity(Gravity.CENTER_VERTICAL);
+        sortFilterBtn.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
+        sortFilterBtn.setPadding(0, 0, dp(12), 0);
+        sortFilterBtn.setMinHeight(dp(44));
+        sortFilterBtn.setSingleLine(true);
+        sortFilterBtn.setAutoSizeTextTypeUniformWithConfiguration(11, 13, 1,
+                TypedValue.COMPLEX_UNIT_SP);
         applyPress(sortFilterBtn);
         sortFilterBtn.setOnClickListener(v -> openSortFilterMenu());
-        row.addView(sortFilterBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        statusBtn = tv("", 14, accentText(), true);
-        statusBtn.setBackground(ripple(glass(18, dark ? 140 : 180)));
-        statusBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        statusBtn.setMinHeight(dp(48));
+        row.addView(sortFilterBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        statusBtn = tv("", 13, textColor(), true);
+        statusBtn.setGravity(Gravity.CENTER_VERTICAL);
+        statusBtn.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
+        statusBtn.setPadding(dp(12), 0, dp(12), 0);
+        statusBtn.setMinHeight(dp(44));
+        statusBtn.setSingleLine(true);
+        statusBtn.setAutoSizeTextTypeUniformWithConfiguration(11, 13, 1,
+                TypedValue.COMPLEX_UNIT_SP);
         applyPress(statusBtn);
         statusBtn.setOnClickListener(v -> openStatusMenu());
-        LinearLayout.LayoutParams stp = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        stp.leftMargin = dp(8);
-        row.addView(statusBtn, stp);
+        row.addView(statusBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         countView = tv("", 13, dimColor(), false);
-        countView.setGravity(Gravity.END);
+        countView.setSingleLine(true);
+        countView.setAutoSizeTextTypeUniformWithConfiguration(8, 13, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        countView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams cp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.weight = 1;
         row.addView(countView, cp);
         content.addView(row, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 列表
+        // 分类筛选 chips（物品页且已有分类时才显示，chip 高 36/热区 44，横向滑动）
+        categoryScroll = new HorizontalScrollView(this);
+        categoryScroll.setHorizontalScrollBarEnabled(false);
+        categoryRow = new LinearLayout(this);
+        categoryRow.setOrientation(LinearLayout.HORIZONTAL);
+        categoryRow.setGravity(Gravity.CENTER_VERTICAL);
+        categoryRow.setPadding(dp(20), 0, dp(20), 0);
+        categoryRow.setMinimumHeight(dp(44));
+        categoryScroll.addView(categoryRow, new HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        categoryScroll.setVisibility(View.GONE);
+        content.addView(categoryScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+
+        // 列表：行白底 + 发丝线，行内边距 20，底部留白避开浮动底栏
         listScroll = new ScrollView(this);
         listScroll.setVerticalScrollBarEnabled(false);
         listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
-        listBox.setPadding(dp(16), dp(8), dp(16), dp(110));
+        listBox.setPadding(dp(20), dp(6), dp(20), dp(110));
         listScroll.addView(listBox, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams sp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
         sp.weight = 1;
         content.addView(listScroll, sp);
 
-        // 底部双标签（浮动玻璃胶囊 + 滑动选中指示块）
-        // 注意：tabBar 是 root 的直接子 View 且 elevation=10，弹层 overlay 必须用
-        // 更高的 translationZ 才能盖住它（见 pushLayer），否则底栏浮在弹层之上。
-        tabBar = new FrameLayout(this);
-        // 指示块按 translationX 从左滑动，RTL 语言下也固定 LTR 防错位滑出
-        tabBar.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
-        tabBar.setBackground(glass(30, dark ? 215 : 225));
-        tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        tabBar.setElevation(dp(10));
-        tabIndicator = new View(this);
-        tabIndicator.setBackground(solid(accent(), 24));
-        FrameLayout.LayoutParams ip = new FrameLayout.LayoutParams(dp(96), dp(48));
-        ip.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
-        tabBar.addView(tabIndicator, ip);
-        tabIndicator.setTranslationX(tab * dp(96));
-        LinearLayout tabLabels = new LinearLayout(this);
-        tabLabels.setOrientation(LinearLayout.HORIZONTAL);
-        String[] names = {"物品", "账号"};
-        for (int i = 0; i < 2; i++) {
-            final int idx = i;
-            TextView t = tv(names[i], 16, dimColor(), true);
-            t.setGravity(Gravity.CENTER);
-            t.setSingleLine(true);
-            t.setEllipsize(TextUtils.TruncateAt.END);
-            t.setPadding(dp(6), dp(11), dp(6), dp(11));
-            t.setBackground(ripple(solid(Color.TRANSPARENT, 24)));
-            t.setOnClickListener(v -> switchTab(idx));
-            tabViews[i] = t;
-            tabLabels.addView(t, lp(dp(96), dp(48)));
+        // ---------- 搜索页（独立页：吉祥物 + 大搜索胶囊 + 范围切换 + 结果） ----------
+        searchPage = new LinearLayout(this);
+        searchPage.setOrientation(LinearLayout.VERTICAL);
+        searchPage.setPadding(dp(20), dp(12), dp(20), 0);
+        LinearLayout searchHead = new LinearLayout(this);
+        searchHeadView = searchHead;
+        searchHead.setOrientation(LinearLayout.HORIZONTAL);
+        searchHead.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout searchHeadText = new LinearLayout(this);
+        searchHeadText.setOrientation(LinearLayout.VERTICAL);
+        TextView searchTitle = tv("找一找", 35, textColor(), true);
+        searchHeadText.addView(searchTitle, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView searchSub = tv("名称、标识、备注、网址都能搜", 13, dimColor(), false);
+        searchHeadText.addView(searchSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+        LinearLayout.LayoutParams shtp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shtp.weight = 1;
+        searchHead.addView(searchHeadText, shtp);
+        searchHead.addView(new MascotView(this, MascotView.MAGNIFIER), lp(dp(104), dp(104)));
+        searchPage.addView(searchHead, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout globalSearchRow = new FrameLayout(this);
+        globalSearchView = new EditText(this);
+        globalSearchView.setHint("搜物品或账号");
+        globalSearchView.setSingleLine(true);
+        globalSearchView.setTextSize(17);
+        globalSearchView.setTextColor(textColor());
+        globalSearchView.setHintTextColor(dimColor());
+        globalSearchView.setBackground(capsuleInputBg());
+        globalSearchView.setPadding(dp(48), 0, dp(48), 0);
+        globalSearchView.setFontFeatureSettings("tnum");
+        globalSearchView.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        globalSearchView.setOnEditorActionListener((v, actionId, event) -> {
+            clearFocusAndHideKeyboard();
+            return true;
+        });
+        globalSearchView.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(60)});
+        globalSearchView.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) {
+                globalQuery = s.toString().trim();
+                if (globalClearBtn != null) {
+                    globalClearBtn.setVisibility(s.length() > 0
+                            ? View.VISIBLE : View.GONE);
+                }
+                globalSearchView.removeCallbacks(globalSearchRefresh);
+                globalSearchView.postDelayed(globalSearchRefresh, 90);
+            }
+        });
+        globalSearchRow.addView(globalSearchView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        ImageView globalSearchIcon = new ImageView(this);
+        globalSearchIcon.setImageResource(R.drawable.ic_search);
+        globalSearchIcon.setColorFilter(dimColor());
+        globalSearchIcon.setClickable(false);
+        FrameLayout.LayoutParams gsip = new FrameLayout.LayoutParams(dp(22), dp(22));
+        gsip.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        gsip.leftMargin = dp(18);
+        globalSearchRow.addView(globalSearchIcon, gsip);
+        globalClearBtn = tv("×", 18, dimColor(), true);
+        globalClearBtn.setGravity(Gravity.CENTER);
+        globalClearBtn.setBackground(ripple(solid(Color.TRANSPARENT, 999)));
+        globalClearBtn.setContentDescription("清除搜索");
+        globalClearBtn.setVisibility(View.GONE);
+        applyPress(globalClearBtn);
+        globalClearBtn.setOnClickListener(v -> {
+            globalSearchView.removeCallbacks(globalSearchRefresh);
+            globalSearchView.setText("");
+            refreshSearchResults();
+        });
+        FrameLayout.LayoutParams gcbp = new FrameLayout.LayoutParams(dp(48), dp(52));
+        gcbp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        globalSearchRow.addView(globalClearBtn, gcbp);
+        searchPage.addView(globalSearchRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(52), 0, 14, 0, 0));
+
+        LinearLayout scopeRow = new LinearLayout(this);
+        scopeRow.setOrientation(LinearLayout.HORIZONTAL);
+        scopeRow.setGravity(Gravity.CENTER_VERTICAL);
+        String[] scopeNames = {"全部", "物品", "账号"};
+        for (int i = 0; i < 3; i++) {
+            final int scope = i;
+            TextView chip = tv(scopeNames[i], 13, dimColor(), true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setPadding(dp(18), 0, dp(18), 0);
+            applyPress(chip);
+            chip.setOnClickListener(v -> {
+                if (searchScope == scope) return;
+                searchScope = scope;
+                styleScopeChips();
+                refreshSearchResults();
+            });
+            scopeChips[i] = chip;
+            FrameLayout chipWrap = new FrameLayout(this);
+            chipWrap.addView(chip, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36),
+                    Gravity.CENTER_VERTICAL));
+            chipWrap.setOnClickListener(v -> chip.performClick());
+            LinearLayout.LayoutParams scp2 = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+            if (i > 0) scp2.leftMargin = dp(8);
+            scopeRow.addView(chipWrap, scp2);
         }
-        tabBar.addView(tabLabels, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        searchPage.addView(scopeRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        styleScopeChips();
+
+        ScrollView searchScroll = new ScrollView(this);
+        searchScroll.setVerticalScrollBarEnabled(false);
+        searchResultsBox = new LinearLayout(this);
+        searchResultsBox.setOrientation(LinearLayout.VERTICAL);
+        searchResultsBox.setPadding(0, dp(6), 0, dp(110));
+        searchScroll.addView(searchResultsBox, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams ssp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        ssp.weight = 1;
+        searchPage.addView(searchScroll, ssp);
+        searchPage.setVisibility(View.GONE);
+        LinearLayout.LayoutParams spp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        spp.weight = 1;
+        content.addView(searchPage, spp);
+        if (!globalQuery.isEmpty()) {
+            globalSearchView.setText(globalQuery);
+            globalSearchView.setSelection(globalQuery.length());
+            globalClearBtn.setVisibility(View.VISIBLE);
+        }
+        // 底导航 5 位：首页 / 物品 / 中央黑圆＋ / 账号 / 搜索（白卡浮动，细线图标+极小字）
+        // tabBar 是 root 直接子 View 且 elevation=8，弹层 overlay 用更高
+        // translationZ 盖住它（见 pushLayer），且有弹层时隐藏，双保险。
+        tabBar = new FrameLayout(this);
+        tabBar.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // RTL 下也固定 LTR 防指示点滑出
+        tabBar.setBackground(surface(999, cardColor())); // 浅灰胶囊底栏
+        tabBar.setElevation(dp(8));
+        LinearLayout navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        navRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+        String[] navNames = {"首页", "物品", "账号", "搜索"};
+        int[] navTabs = {TAB_HOME, TAB_ITEMS, TAB_ACCOUNT, TAB_SEARCH};
+        int[] navIconTypes = {NavIconView.HOME, NavIconView.BOX,
+                NavIconView.PERSON, NavIconView.SEARCH};
+        for (int slot = 0; slot < 5; slot++) {
+            if (slot == 2) {
+                // 中央黑色圆形＋：点开底部菜单选记物品/记账号
+                TextView plus = tv("＋", 26, selText(), true);
+                plus.setGravity(Gravity.CENTER);
+                plus.setBackground(ripple(solid(selBg(), 26)));
+                plus.setContentDescription("记一笔");
+                plus.setElevation(dp(4));
+                applyPress(plus);
+                plus.setOnClickListener(v -> openAddMenu());
+                LinearLayout plusWrap = new LinearLayout(this);
+                plusWrap.setGravity(Gravity.CENTER);
+                plusWrap.addView(plus, lp(dp(52), dp(52)));
+                LinearLayout.LayoutParams pwp = lp(0, dp(56));
+                pwp.weight = 1;
+                navRow.addView(plusWrap, pwp);
+                continue;
+            }
+            final int i = slot < 2 ? slot : slot - 1;
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            cell.setBackground(ripple(solid(Color.TRANSPARENT, 24)));
+            cell.setContentDescription(navNames[i]);
+            applyPress(cell);
+            NavIconView icon = new NavIconView(navIconTypes[i]);
+            icon.setColor(dimColor());
+            cell.addView(icon, lp(dp(26), dp(26)));
+            // 参考底栏只有细线图标、无文字标签；名称只留无障碍描述
+            TextView label = tv(navNames[i], 10, dimColor(), true);
+            label.setVisibility(View.GONE);
+            cell.addView(label, lp(0, 0));
+            final int target = navTabs[i];
+            cell.setOnClickListener(v -> switchTab(target));
+            navSlots[i] = cell;
+            navIcons[i] = icon;
+            navLabels[i] = label;
+            LinearLayout.LayoutParams cellp = lp(0, dp(56));
+            cellp.weight = 1;
+            navRow.addView(cell, cellp);
+        }
+        tabBar.addView(navRow, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 当前页小圆点指示（滑动到对应槽位中心）
+        navDot = new View(this);
+        navDot.setVisibility(View.GONE); // 参考底栏无指示点，选中靠图标变黑
+        navDot.setBackground(solid(accent(), 3));
+        FrameLayout.LayoutParams ndp = new FrameLayout.LayoutParams(dp(6), dp(6));
+        ndp.gravity = Gravity.BOTTOM | Gravity.START;
+        ndp.bottomMargin = dp(3);
+        tabBar.addView(navDot, ndp);
         FrameLayout.LayoutParams tbp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tbp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        tbp.bottomMargin = dp(16);
+        tbp.leftMargin = dp(20); tbp.rightMargin = dp(20);
+        tbp.bottomMargin = dp(12);
         root.addView(tabBar, tbp);
 
         // 安全区 + 键盘遮挡统一处理
@@ -628,7 +931,20 @@ public class MainActivity extends Activity {
                 insetTop = sys.top; insetBottomNav = sys.bottom;
                 insetLeft = sys.left; insetRight = sys.right;
                 int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                updateObstruction(Math.max(insetBottomNav, ime));
+                // 部分输入法窗口含透明工具栏区，IME inset 比键盘视觉高度大，
+                // 照单全收会把弹层顶到只剩标题+底栏、表单 body 塌成 0。
+                // 用可见区域推算的遮挡封顶：弹层底贴键盘视觉顶部即可。
+                android.graphics.Rect frame = new android.graphics.Rect();
+                v.getWindowVisibleDisplayFrame(frame);
+                int[] loc = new int[2];
+                v.getLocationOnScreen(loc);
+                int frameObstructed = (loc[1] + v.getHeight()) - frame.bottom;
+                int obstruction = Math.max(insetBottomNav, ime);
+                if (frameObstructed > insetBottomNav) {
+                    obstruction = Math.min(obstruction,
+                            Math.max(insetBottomNav, frameObstructed));
+                }
+                updateObstruction(obstruction);
             } else {
                 insetTop = insets.getSystemWindowInsetTop();
                 insetBottomNav = insets.getSystemWindowInsetBottom();
@@ -669,13 +985,33 @@ public class MainActivity extends Activity {
         }
         syncChromeVisibility();
         applyInsets();
+        // 深色切换重建 root：撤销条重新挂到新 root，撤销机会不丢
+        if (undoBarView != null && undoSeq > 0) {
+            if (undoBarView.getParent() != null) {
+                ((ViewGroup) undoBarView.getParent()).removeView(undoBarView);
+            }
+            FrameLayout.LayoutParams ubp2 = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            ubp2.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            ubp2.bottomMargin = insetBottomNav + dp(92);
+            ubp2.leftMargin = dp(20); ubp2.rightMargin = dp(20);
+            root.addView(undoBarView, ubp2);
+            syncUndoBarVisibility();
+        }
         // 首帧布局后停靠焦点：无弹层停 root（搜索框不自动聚焦）；
         // 有弹层（深色重建）只确保搜索框不持有焦点，不抢表单正在编辑的字段。
         root.post(() -> {
+            boolean stray = (searchView != null && searchView.isFocused())
+                    || (globalSearchView != null && globalSearchView.isFocused());
             if (layers.isEmpty()) {
-                if (searchView != null && searchView.isFocused()) parkFocusOnRoot();
-            } else if (searchView != null && searchView.isFocused()) {
-                searchView.clearFocus();
+                if (tab == TAB_SEARCH) {
+                    // 进程恢复/重建后落搜索页：与 switchTab 进搜索页同等聚焦
+                    focusGlobalSearchDelayed();
+                } else if (stray) parkFocusOnRoot();
+            } else if (stray) {
+                if (searchView != null) searchView.clearFocus();
+                if (globalSearchView != null) globalSearchView.clearFocus();
             }
         });
     }
@@ -734,26 +1070,71 @@ public class MainActivity extends Activity {
                 ? View.VISIBLE : View.INVISIBLE);
     }
 
-    private void updateObstruction(int v) { bottomObstruction = v; }
+    private void updateObstruction(int v) {
+        // 输入法窗口含透明区时 inset/可见区域都会高估遮挡，弹层会被顶出屏幕
+        // （标题把手消失）。封顶保证可用高至少 200dp：标题+内容+底栏，
+        // 底栏按钮仍完整露在输入法窗口（含其浮动工具栏）上方。
+        if (root != null && root.getHeight() > 0) {
+            int maxObstruction = root.getHeight() - insetTop - dp(200);
+            if (maxObstruction > insetBottomNav) v = Math.min(v, maxObstruction);
+        }
+        bottomObstruction = v;
+    }
 
     private void applyInsets() {
         if (content == null) return;
         content.setPadding(insetLeft, insetTop, insetRight, 0);
         FrameLayout.LayoutParams tbp = (FrameLayout.LayoutParams) tabBar.getLayoutParams();
-        tbp.bottomMargin = Math.max(insetBottomNav, 0) + dp(14);
+        tbp.bottomMargin = Math.max(insetBottomNav, 0) + dp(12);
+        tbp.leftMargin = dp(20) + insetLeft;
+        tbp.rightMargin = dp(20) + insetRight;
         tabBar.setLayoutParams(tbp);
-        // 键盘弹起时一级列表底部留白，避免最后一张卡被键盘盖住
-        listBox.setPadding(dp(16), dp(8), dp(16),
-                dp(110) + Math.max(0, bottomObstruction - insetBottomNav));
+        // 底部留白 = 底栏区 110 + 导航栏 inset（视口延伸到导航栏后，
+        // 不加 inset 时最后一行/空状态按钮会被浮动底栏压住）+ 键盘额外遮挡
+        int bottomPad = dp(110) + insetBottomNav
+                + Math.max(0, bottomObstruction - insetBottomNav);
+        listBox.setPadding(dp(20), dp(6), dp(20), bottomPad);
+        if (homeBox != null) homeBox.setPadding(dp(20), dp(2), dp(20), bottomPad);
+        if (searchResultsBox != null) {
+            searchResultsBox.setPadding(0, dp(6), 0, bottomPad);
+        }
+        // 键盘弹起时收起搜索标题区，结果首行不被键盘盖住
+        if (searchHeadView != null) {
+            searchHeadView.setVisibility(bottomObstruction > dp(120)
+                    ? View.GONE : View.VISIBLE);
+        }
         for (Layer l : layers) {
             l.overlay.setPadding(insetLeft, insetTop, insetRight,
                     Math.max(bottomObstruction, insetBottomNav));
         }
+        if (undoBarView != null && undoBarView.getParent() != null
+                && undoBarView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams ubp =
+                    (FrameLayout.LayoutParams) undoBarView.getLayoutParams();
+            ubp.bottomMargin = insetBottomNav + dp(92); // 底栏上方 + 8dp 间隙
+            undoBarView.setLayoutParams(ubp);
+        }
+    }
+
+    private void clearListSearch(int whichTab) {
+        searchByTab[whichTab] = "";
+        if (tab == whichTab) {
+            searchText = "";
+            suppressSearchWatcher = true;
+            searchView.setText("");
+            suppressSearchWatcher = false;
+            clearSearchBtn.setVisibility(View.GONE);
+        }
     }
 
     private void switchTab(int idx) {
-        if (tab == idx) return;
-        // 切页清焦点收键盘：搜索框两页共用一个控件，焦点残留会让打字串进另一页搜索
+        if (tab == idx) {
+            // 再点当前页回顶部（首页问候/列表首行）
+            if (idx == TAB_HOME && homeScroll != null) homeScroll.smoothScrollTo(0, 0);
+            else if (listScroll != null) listScroll.smoothScrollTo(0, 0);
+            return;
+        }
+        // 切页清焦点收键盘：列表搜索框两页共用一个控件，焦点残留会让打字串进另一页
         clearFocusAndHideKeyboard();
         searchByTab[tab] = searchText;
         tab = idx;
@@ -762,55 +1143,993 @@ public class MainActivity extends Activity {
         searchView.setText(searchText);
         suppressSearchWatcher = false;
         clearSearchBtn.setVisibility(searchText.isEmpty() ? View.GONE : View.VISIBLE);
+        if (tab == TAB_HOME && homeScroll != null) homeScroll.post(() -> homeScroll.scrollTo(0, 0));
         refreshAll(true);
+        if (tab == TAB_SEARCH) focusGlobalSearchDelayed();
+    }
+
+    /** 进/回搜索页直接可打字（焦点只给搜索页自己的框，不串列表搜索）。 */
+    private void focusGlobalSearchDelayed() {
+        if (globalSearchView == null) return;
+        globalSearchView.postDelayed(() -> {
+            if (tab == TAB_SEARCH && layers.isEmpty() && closingLayers == 0) {
+                globalSearchView.setSelection(globalSearchView.getText().length());
+                focusAndShowKeyboard(globalSearchView);
+            }
+        }, 120);
     }
 
     private void refreshAll(boolean animate) {
-        titleView.setText(tab == 0 ? "物品" : "账号");
-        searchView.setHint(tab == 0 ? "搜索物品名称 / 分类" : "搜索 App / 账号");
-        for (int i = 0; i < 2; i++) {
-            tabViews[i].setTextColor(i == tab ? Color.WHITE : dimColor());
-        }
-        if (tabIndicator != null) {
-            float target = tab * dp(96);
-            if (animate && Math.abs(tabIndicator.getTranslationX() - target) > 1) {
-                tabIndicator.animate().translationX(target).setDuration(260)
-                        .setInterpolator(new DecelerateInterpolator()).start();
-            } else if (!animate) {
-                tabIndicator.animate().cancel();
-                tabIndicator.setTranslationX(target);
+        boolean listTab = tab == TAB_ITEMS || tab == TAB_ACCOUNT;
+        homeScroll.setVisibility(tab == TAB_HOME ? View.VISIBLE : View.GONE);
+        searchPage.setVisibility(tab == TAB_SEARCH ? View.VISIBLE : View.GONE);
+        headerView.setVisibility(listTab ? View.VISIBLE : View.GONE);
+        overviewBox.setVisibility(listTab ? View.VISIBLE : View.GONE);
+        searchRowView.setVisibility(listTab ? View.VISIBLE : View.GONE);
+        filterRowView.setVisibility(listTab ? View.VISIBLE : View.GONE);
+        listScroll.setVisibility(listTab ? View.VISIBLE : View.GONE);
+        if (!listTab) categoryScroll.setVisibility(View.GONE);
+        titleView.setText(tab == TAB_ACCOUNT ? "账号" : "物品");
+        searchView.setHint(tab == TAB_ACCOUNT ? "搜索账号" : "搜索物品");
+        refreshNav(animate);
+        if (animate) {
+            // 切页淡入 + 轻横滑（只动当前页容器）
+            View page = tab == TAB_HOME ? homeScroll
+                    : tab == TAB_SEARCH ? searchPage : listScroll;
+            page.setAlpha(0f);
+            page.setTranslationX(dp(14));
+            page.animate().alpha(1f).translationX(0).setDuration(240)
+                    .setInterpolator(ENTER).start();
+            if (listTab) {
+                titleView.setAlpha(0f);
+                titleView.animate().alpha(1f).setDuration(240).setInterpolator(ENTER).start();
+                overviewBox.setAlpha(0f);
+                overviewBox.setTranslationY(dp(12));
+                overviewBox.animate().alpha(1f).translationY(0).setDuration(240)
+                        .setInterpolator(ENTER).start();
             }
         }
-        if (animate) {
-            titleView.setAlpha(0f);
-            titleView.animate().alpha(1f).setDuration(240).start();
-            overviewBox.setAlpha(0f);
-            overviewBox.setTranslationY(dp(10));
-            overviewBox.animate().alpha(1f).translationY(0).setDuration(260)
-                    .setInterpolator(new DecelerateInterpolator()).start();
+        if (tab == TAB_HOME) {
+            refreshHome(animate || !homeShownOnce);
+            homeShownOnce = true;
+            return;
         }
-        sortFilterBtn.setText(tab == 0 ? "排序：" + SORT_NAMES[sortMode] + "  ▾"
-                : "筛选：" + FILTER_NAMES[filterMode] + "  ▾");
-        if (statusBtn != null) {
-            statusBtn.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
-            statusBtn.setText("状态：" + STATUS_NAMES[statusMode] + "  ▾");
+        if (tab == TAB_SEARCH) {
+            styleScopeChips();
+            refreshSearchResults();
+            return;
+        }
+        // 筛选文字按钮：非默认时尾加橙色小圆点，不整字变色
+        if (tab == TAB_ITEMS) {
+            sortFilterBtn.setText(filterLabel(SORT_NAMES[sortMode], sortMode != 0));
+            statusBtn.setVisibility(View.VISIBLE);
+            statusBtn.setText(filterLabel(STATUS_NAMES[statusMode], statusMode != 0));
+        } else {
+            sortFilterBtn.setText(filterLabel(
+                    filterMode == 0 ? "全部方式" : FILTER_NAMES[filterMode], filterMode != 0));
+            statusBtn.setVisibility(View.GONE);
         }
         refreshOverview();
+        refreshCategoryChips();
         refreshList(animate);
     }
 
+    /** 底导航选中态：图标/字变近黑（深色变白），橙色小圆点滑动到槽位中心。 */
+    private void refreshNav(boolean animate) {
+        int[] navTabs = {TAB_HOME, TAB_ITEMS, TAB_ACCOUNT, TAB_SEARCH};
+        for (int i = 0; i < 4; i++) {
+            boolean sel = navTabs[i] == tab;
+            if (navIcons[i] != null) navIcons[i].setColor(sel ? textColor() : dimColor());
+            if (navLabels[i] != null) {
+                navLabels[i].setTextColor(sel ? textColor() : dimColor());
+            }
+        }
+        if (navDot == null || tabBar == null) return;
+        tabBar.post(() -> {
+            int slot = tab == TAB_HOME ? 0 : tab == TAB_ITEMS ? 1
+                    : tab == TAB_ACCOUNT ? 2 : 3;
+            LinearLayout cell = navSlots[slot];
+            if (cell == null || cell.getWidth() == 0) return;
+            float target = cell.getLeft() + cell.getWidth() / 2f - dp(3);
+            if (animate && navDot.getTranslationX() != 0) {
+                navDot.animate().translationX(target).setDuration(260)
+                        .setInterpolator(ENTER).start();
+            } else {
+                navDot.animate().cancel();
+                navDot.setTranslationX(target);
+            }
+        });
+    }
+
+    /** 搜索页范围 chip：选中黑底白字（深色反转），未选白卡灰字。 */
+    private void styleScopeChips() {
+        for (int i = 0; i < 3; i++) {
+            TextView chip = scopeChips[i];
+            if (chip == null) continue;
+            boolean sel = searchScope == i;
+            chip.setTextColor(sel ? selText() : dimColor());
+            chip.setBackground(ripple(chipBg(sel)));
+        }
+    }
+
+    private CharSequence filterLabel(String label, boolean active) {
+        String text = label + "  ▾" + (active ? " ●" : "");
+        if (!active) return text;
+        android.text.SpannableString ss = new android.text.SpannableString(text);
+        ss.setSpan(new android.text.style.ForegroundColorSpan(accent()),
+                text.length() - 1, text.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new android.text.style.RelativeSizeSpan(0.62f),
+                text.length() - 1, text.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return ss;
+    }
+
+    // ---------- 首页 ----------
+    /** 首页：问候 + 小字统计 + 快捷入口 + 接下来 + 分类大卡 + 账号概览。口径与概览一致。 */
+    private void refreshHome(boolean animate) {
+        if (homeBox == null) return;
+        homeBox.removeAllViews();
+        long today = todayEpochDay();
+        double total = 0, dailyTotal = 0;
+        int activeCount = 0, retiredCount = 0;
+        Store.Item nearest = null;
+        long nearestLeft = Long.MAX_VALUE;
+        for (Store.Item it : store.items) {
+            if (it.retired) { retiredCount++; continue; }
+            activeCount++;
+            total += it.value;
+            dailyTotal += it.daily(today);
+            if (it.hasWarranty()) {
+                long left = Logic.warrantyDaysLeft(it.warrantyEpochDay(), today);
+                if (left >= 0 && left <= 30 && left < nearestLeft) {
+                    nearestLeft = left;
+                    nearest = it;
+                }
+            }
+        }
+        java.util.List<java.util.List<String>[]> allIds = new java.util.ArrayList<>();
+        for (Store.Account ac : store.accounts) allIds.add(ac.identifierLists);
+        int[] per = Logic.distinctIdentifierCounts(allIds);
+
+        int stagger = 0;
+        // 问候大标题（随数据：保修临期 > 日均档位 > 件数）+ 吉祥物挥手
+        LinearLayout greet = new LinearLayout(this);
+        greet.setOrientation(LinearLayout.HORIZONTAL);
+        greet.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout greetText = new LinearLayout(this);
+        greetText.setOrientation(LinearLayout.VERTICAL);
+        String title;
+        if (nearest != null) {
+            title = "「" + truncateName(nearest.name, 6) + "」保修\n"
+                    + (nearestLeft == 0 ? "今天就到期" : "还剩 " + nearestLeft + " 天");
+        } else if (activeCount == 0 && store.accounts.isEmpty()) {
+            title = "账本还空着\n先记一件吧";
+        } else if (dailyTotal >= 100) {
+            title = "今天也在\n认真花钱";
+        } else if (dailyTotal >= 30) {
+            title = "花得明明白白\n继续保持";
+        } else if (dailyTotal >= 5) {
+            title = "日子过得\n挺有数";
+        } else if (activeCount >= 50) {
+            title = "家底越来越厚了\n都记着呢";
+        } else if (activeCount > 0) {
+            title = "小钱也是钱\n记着呢";
+        } else {
+            title = "物品还没记\n账号先看着";
+        }
+        // 参考图问候：第一行灰、第二行黑，35sp 粗体紧行距；长句 autosize 降字不截断
+        String[] titleLines = title.split("\n", 2);
+        TextView greetLine1 = tv(titleLines[0], 33, dimColor(), true);
+        greetLine1.setSingleLine(true);
+        greetLine1.setAutoSizeTextTypeUniformWithConfiguration(22, 33, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        greetText.addView(greetLine1, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (titleLines.length > 1) {
+            TextView greetLine2 = tv(titleLines[1], 33, textColor(), true);
+            greetLine2.setSingleLine(true);
+            greetLine2.setAutoSizeTextTypeUniformWithConfiguration(22, 33, 1,
+                    TypedValue.COMPLEX_UNIT_SP);
+            greetText.addView(greetLine2, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        // 小字统计两行（参考图标题下小字）：日均并入这里，首页不再放超大金额 hero
+        TextView greetSub = tv("在用 " + activeCount + " 件 · 日均 "
+                + Logic.formatDaily(dailyTotal) + "/天", 13, dimColor(), false);
+        greetSub.setSingleLine(true);
+        greetSub.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        greetText.addView(greetSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+        TextView greetSub2 = tv("总投入 " + Logic.formatMoney(total) + " · "
+                + store.accounts.size() + " 个账号"
+                + (retiredCount > 0 ? " · 已退役 " + retiredCount + " 件不计入" : ""),
+                13, dimColor(), false);
+        greetSub2.setSingleLine(true);
+        greetSub2.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        greetText.addView(greetSub2, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 1, 0, 0));
+        LinearLayout.LayoutParams gtp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gtp.weight = 1;
+        greet.addView(greetText, gtp);
+        greet.addView(new MascotView(this, MascotView.WAVE), lp(dp(98), dp(98)));
+        homeBox.addView(greet, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        homeStagger(greet, stagger++, animate);
+
+        // 4 圆形快捷入口
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] quickNames = {"记物品", "记账号", "备份", "搜索"};
+        int[] quickIcons = {NavIconView.BOX, NavIconView.PERSON,
+                NavIconView.BACKUP, NavIconView.SEARCH};
+        for (int i = 0; i < 4; i++) {
+            final int qi = i;
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            FrameLayout circle = new FrameLayout(this);
+            circle.setBackground(ripple(solid(fillColor(), 999)));
+            NavIconView icon = new NavIconView(quickIcons[i]);
+            icon.setColor(textColor());
+            FrameLayout.LayoutParams icp = new FrameLayout.LayoutParams(dp(26), dp(26));
+            icp.gravity = Gravity.CENTER;
+            circle.addView(icon, icp);
+            cell.addView(circle, lp(dp(60), dp(60)));
+            TextView label = tv(quickNames[i], 13, textColor(), true);
+            label.setGravity(Gravity.CENTER);
+            cell.addView(label, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
+            cell.setContentDescription(quickNames[i]);
+            applyPress(cell);
+            cell.setOnClickListener(v -> {
+                if (qi == 0) openItemForm(null);
+                else if (qi == 1) openAccountForm(null);
+                else if (qi == 2) openBackupMenu();
+                else switchTab(TAB_SEARCH);
+            });
+            LinearLayout.LayoutParams qp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qp.weight = 1;
+            quickRow.addView(cell, qp);
+        }
+        homeBox.addView(quickRow, homeCardLp(10));
+        homeStagger(quickRow, stagger++, animate);
+
+        // 「接下来」卡：保修 30 天内最近到期（参考 Next up：铃铛+接下来+右上查看全部）
+        LinearLayout nextCard = homeCard();
+        nextCard.setPadding(dp(18), dp(12), dp(18), dp(13));
+        LinearLayout nextHead = new LinearLayout(this);
+        nextHead.setOrientation(LinearLayout.HORIZONTAL);
+        nextHead.setGravity(Gravity.CENTER_VERTICAL);
+        NavIconView bell = new NavIconView(NavIconView.BELL);
+        bell.setColor(textColor());
+        nextHead.addView(bell, lp(dp(18), dp(18)));
+        TextView nextLabel = tv("接下来", 15, textColor(), true);
+        LinearLayout.LayoutParams nlp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.weight = 1;
+        nlp.leftMargin = dp(6);
+        nextHead.addView(nextLabel, nlp);
+        TextView nextAll = tv("查看全部", 13, dimColor(), false);
+        nextAll.setGravity(Gravity.CENTER);
+        nextAll.setPadding(dp(8), dp(4), 0, dp(4));
+        nextAll.setBackground(ripple(solid(Color.TRANSPARENT, 999)));
+        nextAll.setContentDescription("查看全部物品");
+        applyPress(nextAll);
+        nextAll.setOnClickListener(v -> switchTab(TAB_ITEMS));
+        nextHead.addView(nextAll, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        nextCard.addView(nextHead, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout nextRow = new LinearLayout(this);
+        nextRow.setOrientation(LinearLayout.HORIZONTAL);
+        nextRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout nextText = new LinearLayout(this);
+        nextText.setOrientation(LinearLayout.VERTICAL);
+        if (nearest != null) {
+            final Store.Item target = nearest;
+            TextView nextTitle = tv("「" + nearest.name + "」保修"
+                    + (nearestLeft == 0 ? "今天到期" : "还剩 " + nearestLeft + " 天"),
+                    20, textColor(), true);
+            nextTitle.setMaxLines(2);
+            nextTitle.setEllipsize(TextUtils.TruncateAt.END);
+            nextText.addView(nextTitle, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView nextSub = tv(Logic.dateLabel(nearest.warrantyYear,
+                    nearest.warrantyMonth, nearest.warrantyDay) + " 到期 · 点开看看",
+                    13, accentText(), true);
+            nextText.addView(nextSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
+            nextCard.setOnClickListener(v -> openItemDetail(target));
+            nextCard.setContentDescription("保修临期：" + nearest.name);
+        } else {
+            TextView nextTitle = tv("最近没什么要到期的", 20, textColor(), true);
+            nextText.addView(nextTitle, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView nextSub = tv(activeCount == 0
+                    ? "记下物品和保修日，这里会提前提醒你"
+                    : "保修都还远着，放心用", 13, dimColor(), false);
+            nextText.addView(nextSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
+        }
+        LinearLayout.LayoutParams ntp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ntp.weight = 1;
+        ntp.leftMargin = 0;
+        nextRow.addView(nextText, ntp);
+        // 右侧空心勾选圆（参考 Next up 卡）
+        TextView nextCheck = tv(nearest != null ? "!" : "", 15,
+                nearest != null ? accentText() : dimColor(), true);
+        nextCheck.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable ring =
+                new android.graphics.drawable.GradientDrawable();
+        ring.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        ring.setColor(Color.TRANSPARENT);
+        ring.setStroke(dp(2), nearest != null ? accent() : hairlineColor());
+        nextCheck.setBackground(ring);
+        LinearLayout.LayoutParams ncp = lp(dp(32), dp(32));
+        ncp.leftMargin = dp(10);
+        nextRow.addView(nextCheck, ncp);
+        nextCard.addView(nextRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
+        if (nearest != null) applyPress(nextCard);
+        homeBox.addView(nextCard, homeCardLp(10));
+        homeStagger(nextCard, stagger++, animate);
+
+        // 分类 2 列大卡（只数在用：无在用物品的分类/未分类不进首页卡）
+        java.util.List<String> cats = new ArrayList<>();
+        boolean hasUncategorized = false;
+        for (Store.Item it : store.items) {
+            if (it.retired) continue;
+            cats.add(it.category);
+            if (Logic.isUncategorized(it.category)) hasUncategorized = true;
+        }
+        java.util.List<String> distinct = Logic.distinctCategories(cats);
+        if (!distinct.isEmpty() || hasUncategorized) {
+            TextView catLabel = tv("CATEGORIES", 11, dimColor(), true);
+            catLabel.setLetterSpacing(0.12f);
+            catLabel.setPadding(dp(4), dp(12), dp(4), dp(7));
+            homeBox.addView(catLabel, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            homeStagger(catLabel, stagger++, animate);
+            java.util.List<String> labels = new ArrayList<>();
+            if (hasUncategorized) labels.add(Logic.UNCATEGORIZED_FILTER);
+            labels.addAll(distinct);
+            for (int i = 0; i < labels.size(); i += 2) {
+                LinearLayout gridRow = new LinearLayout(this);
+                gridRow.setOrientation(LinearLayout.HORIZONTAL);
+                for (int j = 0; j < 2; j++) {
+                    if (i + j < labels.size()) {
+                        gridRow.addView(homeCategoryCard(labels.get(i + j), today),
+                                homeGridLp(j == 1));
+                    } else {
+                        View spacer = new View(this);
+                        gridRow.addView(spacer, homeGridLp(j == 1));
+                    }
+                }
+                homeBox.addView(gridRow, homeCardLp(i == 0 ? 0 : 12));
+                homeStagger(gridRow, stagger++, animate);
+            }
+        }
+
+        // 账号概览卡
+        LinearLayout accountCard = homeCard();
+        TextView accountLabel = tv("账号", 11, dimColor(), true);
+        accountLabel.setLetterSpacing(0.12f);
+        accountCard.addView(accountLabel, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout accountRow = new LinearLayout(this);
+        accountRow.setOrientation(LinearLayout.HORIZONTAL);
+        accountRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout accountText = new LinearLayout(this);
+        accountText.setOrientation(LinearLayout.VERTICAL);
+        TextView accountNum = tv(store.accounts.size() + " 个账号", 27, textColor(), true);
+        accountNum.setSingleLine(true);
+        accountText.addView(accountNum, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView accountSub = tv("不同标识：QQ " + per[0] + " · 手机号 " + per[1]
+                + " · 微信 " + per[2] + " · 邮箱 " + per[3], 13, dimColor(), false);
+        accountText.addView(accountSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+        LinearLayout.LayoutParams atp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        atp.weight = 1;
+        accountRow.addView(accountText, atp);
+        accountRow.addView(tv("›", 20, dimColor(), false),
+                lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        accountCard.addView(accountRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
+        applyPress(accountCard);
+        accountCard.setContentDescription("查看全部账号");
+        accountCard.setOnClickListener(v -> {
+            clearListSearch(TAB_ACCOUNT); // 清旧搜索/方式筛选，跳过去看全部账号
+            filterMode = 0;
+            switchTab(TAB_ACCOUNT);
+        });
+        homeBox.addView(accountCard, homeCardLp(14));
+        homeStagger(accountCard, stagger, animate);
+    }
+
+    private String truncateName(String name, int maxChars) {
+        if (name == null) return "";
+        if (name.codePointCount(0, name.length()) <= maxChars) return name;
+        return name.substring(0, name.offsetByCodePoints(0, maxChars)) + "…";
+    }
+
+    private LinearLayout homeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(ripple(solid(cardColor(), 28)));
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+        return card;
+    }
+
+    private LinearLayout.LayoutParams homeCardLp(int topDp) {
+        LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private LinearLayout.LayoutParams homeGridLp(boolean second) {
+        LinearLayout.LayoutParams p = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.weight = 1;
+        if (second) p.leftMargin = dp(12);
+        return p;
+    }
+
+    /** 首页卡片错落浮现（stagger 40ms），只在切页/首屏时播。 */
+    private void homeStagger(View v, int index, boolean animate) {
+        if (!animate) return;
+        v.setAlpha(0f);
+        v.setTranslationY(dp(16));
+        v.animate().alpha(1f).translationY(0).setDuration(280)
+                .setStartDelay(index * 40L)
+                .setInterpolator(ENTER).start();
+    }
+
+    private View homeCategoryCard(final String filter, long today) {
+        int count = 0;
+        double daily = 0;
+        for (Store.Item it : store.items) {
+            if (it.retired) continue; // 卡面口径：在用件数 + 在用日均
+            if (!Logic.categoryFilterMatches(filter, it.category)) continue;
+            count++;
+            daily += it.daily(today);
+        }
+        String name = Logic.categoryFilterLabel(filter);
+        // 参考 DESKS 大卡：高而方（202dp），左上图标+名称、右上小锁、左下超大数字、鸭占右半
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(ripple(solid(cardColor(), 28)));
+        roundOutline(card, 28); // 鸭子贴边微溢出时按圆角裁切，不出卡
+        card.setMinimumHeight(dp(202));
+        int[] poses = {MascotView.WAVE, MascotView.PLANE, MascotView.COIN,
+                MascotView.MAGNIFIER, MascotView.PEEK, MascotView.LIE, MascotView.BOX};
+        int pose = poses[Math.abs(name.hashCode()) % poses.length];
+        MascotView duck = new MascotView(this, pose);
+        // 鸭子大：约 58% 卡宽 × 60% 卡高（720 宽下卡约 154dp），贴右下微溢出
+        FrameLayout.LayoutParams duckP = new FrameLayout.LayoutParams(dp(84), dp(114));
+        duckP.gravity = Gravity.BOTTOM | Gravity.END;
+        duckP.bottomMargin = dp(-2);
+        duckP.rightMargin = dp(-2);
+        card.addView(duck, duckP);
+        // 左上：小图标 + 分类名（参考 DESKS 卡）
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.setPadding(dp(18), dp(18), dp(16), 0);
+        topRow.addView(letterTile(name, 28), lp(dp(28), dp(28)));
+        TextView nameV = tv(name, 15, textColor(), true);
+        nameV.setMaxLines(2);
+        nameV.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams nameP = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nameP.weight = 1;
+        nameP.leftMargin = dp(8);
+        topRow.addView(nameV, nameP);
+        // 右上小锁（参考 DESKS 卡，弱化显示）
+        NavIconView lock = new NavIconView(NavIconView.LOCK);
+        lock.setColor(dimColor());
+        lock.setAlpha(0.55f);
+        LinearLayout.LayoutParams lockP = lp(dp(16), dp(16));
+        lockP.leftMargin = dp(4);
+        topRow.addView(lock, lockP);
+        FrameLayout.LayoutParams topP = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        topP.gravity = Gravity.TOP;
+        card.addView(topRow, topP);
+        // 左下：超大数字件数（40sp）+ 小字「件 · ¥X/天」一行；文字在鸭子之上不被压
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(18), 0, dp(18), dp(17));
+        TextView countV = tv(String.valueOf(count), 40, textColor(), true);
+        countV.setSingleLine(true);
+        countV.setAutoSizeTextTypeUniformWithConfiguration(24, 40, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        texts.addView(countV, lp(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView unitV = tv("件", 12, dimColor(), false);
+        texts.addView(unitV, lpM(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT,
+                0, 2, 0, 0));
+        TextView dailyV = tv((daily >= 1000 ? "¥" + String.format(Locale.ROOT, "%,.0f", daily) : Logic.formatDaily(daily)) + "/天",
+                12, dimColor(), false);
+        dailyV.setSingleLine(true);
+        dailyV.setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        texts.addView(dailyV, lpM(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT,
+                0, 1, 0, 0));
+        FrameLayout.LayoutParams textsP = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        textsP.gravity = Gravity.BOTTOM;
+        card.addView(texts, textsP);
+        applyPress(card);
+        card.setContentDescription("查看分类：" + name);
+        card.setOnClickListener(v -> {
+            categoryFilter = filter;
+            statusMode = 1; // 与卡面在用口径一致
+            clearListSearch(TAB_ITEMS); // 清旧搜索，免得跳过去被藏住
+            switchTab(TAB_ITEMS);
+        });
+        return card;
+    }
+
+    // ---------- 搜索页 ----------
+    /** 搜索页结果：复用现有匹配（物品名称/分类/备注/退役原因，账号 Logic.accountMatches）。 */
+    private void refreshSearchResults() {
+        if (searchResultsBox == null) return;
+        searchResultsBox.removeAllViews();
+        String q = globalQuery.toLowerCase(Locale.ROOT);
+        if (q.isEmpty()) {
+            LinearLayout hint = homeCard();
+            hint.setGravity(Gravity.CENTER_HORIZONTAL);
+            hint.addView(new MascotView(this, MascotView.PEEK), lp(dp(104), dp(104)));
+            int activeItems = 0;
+            for (Store.Item it : store.items) if (!it.retired) activeItems++;
+            TextView hintText = tv("在用 " + activeItems + " 件物品 · "
+                    + store.accounts.size() + " 个账号", 15, textColor(), true);
+            hintText.setGravity(Gravity.CENTER);
+            hint.addView(hintText, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 0));
+            TextView hintSub = tv("输入关键词，物品和账号一起找", 13, dimColor(), false);
+            hintSub.setGravity(Gravity.CENTER);
+            hint.addView(hintSub, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+            searchResultsBox.addView(hint, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        long today = todayEpochDay();
+        java.util.List<Store.Item> itemHits = new ArrayList<>();
+        if (searchScope != 2) {
+            for (Store.Item it : store.items) {
+                if (it.name.toLowerCase(Locale.ROOT).contains(q)
+                        || it.category.toLowerCase(Locale.ROOT).contains(q)
+                        || it.note.toLowerCase(Locale.ROOT).contains(q)
+                        || safeStr(it.retireReason).toLowerCase(Locale.ROOT).contains(q)) itemHits.add(it);
+            }
+            Collections.sort(itemHits, (a, b) -> {
+                int ra = a.name.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                int rb = b.name.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                if (ra != rb) return ra - rb;
+                return a.name.compareTo(b.name);
+            });
+        }
+        java.util.List<Store.Account> accountHits = new ArrayList<>();
+        if (searchScope != 1) {
+            for (Store.Account ac : store.accounts) {
+                if (Logic.accountMatches(ac.appName, ac.identifierLists,
+                        ac.note, ac.website, q)) accountHits.add(ac);
+            }
+            Collections.sort(accountHits, (a, b) -> {
+                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+                int ra = a.appName.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                int rb = b.appName.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                if (ra != rb) return ra - rb;
+                return a.appName.toLowerCase(Locale.ROOT)
+                        .compareTo(b.appName.toLowerCase(Locale.ROOT));
+            });
+            if (!accountHits.isEmpty() && !IconLib.isLoaded() && !iconWaiterPending) {
+                iconWaiterPending = true;
+                IconLib.ensureLoaded(this, () -> {
+                    iconWaiterPending = false;
+                    if (tab == TAB_SEARCH && layers.isEmpty()) refreshSearchResults();
+                    else if (tab == TAB_ACCOUNT && layers.isEmpty()) refreshList(false);
+                });
+            }
+        }
+        if (itemHits.isEmpty() && accountHits.isEmpty()) {
+            LinearLayout empty = new LinearLayout(this);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setGravity(Gravity.CENTER_HORIZONTAL);
+            empty.setPadding(dp(20), dp(28), dp(20), dp(20));
+            empty.addView(new MascotView(this, MascotView.LIE), lp(dp(120), dp(120)));
+            TextView t = tv("没搜到「" + globalQuery + "」", 16, textColor(), true);
+            t.setGravity(Gravity.CENTER);
+            empty.addView(t, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
+            TextView d = tv("换个关键词，或切换上面的范围试试", 13, dimColor(), false);
+            d.setGravity(Gravity.CENTER);
+            empty.addView(d, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+            searchResultsBox.addView(empty, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        if (!itemHits.isEmpty()) {
+            searchResultsBox.addView(groupTitle("物品 " + itemHits.size()),
+                    lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (Store.Item it : itemHits) {
+                searchResultsBox.addView(searchItemRow(it, today), searchRowLp());
+            }
+        }
+        if (!accountHits.isEmpty()) {
+            searchResultsBox.addView(groupTitle("账号 " + accountHits.size()),
+                    lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (Store.Account ac : accountHits) {
+                searchResultsBox.addView(searchAccountRow(ac, q), searchRowLp());
+            }
+        }
+    }
+
+    private LinearLayout.LayoutParams searchRowLp() {
+        LinearLayout.LayoutParams p = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.bottomMargin = dp(10);
+        return p;
+    }
+
+    private View searchItemRow(final Store.Item it, long today) {
+        LinearLayout card = listRow();
+        card.addView(itemThumb(it, 44), lp(dp(44), dp(44)));
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        TextView name = tv(it.name + (it.retired ? " · 已退役" : ""), 16, textColor(), true);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        mid.addView(name, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        String sub = (Logic.isUncategorized(it.category) ? "未分类" : it.category)
+                + " · 持有" + it.heldDays(today) + "天";
+        TextView subV = tv(sub, 13, dimColor(), false);
+        subV.setMaxLines(2);
+        subV.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        mid.addView(subV, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+        LinearLayout.LayoutParams mp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mp.weight = 1;
+        mp.setMargins(dp(12), 0, dp(12), 0);
+        card.addView(mid, mp);
+        double daily = it.daily(today);
+        TextView d = tv(daily < 0 ? "净赚 " + Logic.formatMoney(-daily * it.heldDays(today))
+                : Logic.formatDaily(daily) + "/天", 16,
+                it.retired ? dimColor() : textColor(), true);
+        d.setSingleLine(true);
+        d.setGravity(Gravity.END);
+        // 金额封顶宽 + 降字，名称（weight=1）不被长金额挤没
+        d.setMaxWidth(dp(128));
+        d.setAutoSizeTextTypeUniformWithConfiguration(9, 16, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        card.addView(d, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.setTag(it.id);
+        card.setOnClickListener(v -> openItemDetail(it));
+        card.setOnLongClickListener(v -> { openItemMenu(it); return true; });
+        return card;
+    }
+
+    private View searchAccountRow(final Store.Account ac, String q) {
+        LinearLayout card = listRow();
+        card.addView(accountTile(ac, 44), lp(dp(44), dp(44)));
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        TextView name = tv(ac.appName, 16, textColor(), true);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        mid.addView(name, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        String matched = Logic.matchedIdentifier(ac.identifierLists, q);
+        TextView subV = tv("", 13, dimColor(), false);
+        if (!matched.isEmpty()) {
+            android.text.SpannableString ss =
+                    new android.text.SpannableString(matched + " · 搜索命中");
+            ss.setSpan(new android.text.style.ForegroundColorSpan(textColor()),
+                    0, matched.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new android.text.style.ForegroundColorSpan(accentText()),
+                    matched.length(), ss.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            subV.setText(ss);
+        } else {
+            subV.setText(accountSubText(ac));
+        }
+        subV.setMaxLines(2);
+        subV.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        mid.addView(subV, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+        LinearLayout.LayoutParams mp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mp.weight = 1;
+        mp.setMargins(dp(12), 0, dp(8), 0);
+        card.addView(mid, mp);
+        card.addView(tv("›", 20, dimColor(), false),
+                lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.setTag(ac.id);
+        card.setOnClickListener(v -> openAccountDetail(ac));
+        card.setOnLongClickListener(v -> { openAccountMenu(ac); return true; });
+        return card;
+    }
+
+    /** 中央＋底部菜单：记物品 / 记账号两张大选项卡。 */
+    private void openAddMenu() {
+        if (guarded("addMenu")) return;
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        final Layer[] holder = new Layer[1];
+        String[] names = {"记物品", "记账号"};
+        String[] descs = {"名称、价格、购买日，自动算日均", "注册方式、标识、密码一起记"};
+        int[] icons = {NavIconView.BOX, NavIconView.PERSON};
+        for (int i = 0; i < 2; i++) {
+            final int idx = i;
+            LinearLayout option = new LinearLayout(this);
+            option.setOrientation(LinearLayout.HORIZONTAL);
+            option.setGravity(Gravity.CENTER_VERTICAL);
+            option.setBackground(ripple(fillBg(24)));
+            option.setPadding(dp(18), dp(16), dp(18), dp(16));
+            FrameLayout circle = new FrameLayout(this);
+            circle.setBackground(solid(bgColor(), 26));
+            NavIconView icon = new NavIconView(icons[i]);
+            icon.setColor(textColor());
+            FrameLayout.LayoutParams icp = new FrameLayout.LayoutParams(dp(26), dp(26));
+            icp.gravity = Gravity.CENTER;
+            circle.addView(icon, icp);
+            option.addView(circle, lp(dp(56), dp(56)));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.addView(tv(names[i], 17, textColor(), true),
+                    lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            texts.addView(tv(descs[i], 13, dimColor(), false),
+                    lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+            LinearLayout.LayoutParams tp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tp.weight = 1;
+            tp.leftMargin = dp(14);
+            option.addView(texts, tp);
+            option.addView(tv("›", 20, dimColor(), false),
+                    lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            applyPress(option);
+            option.setContentDescription(names[i]);
+            option.setOnClickListener(v -> {
+                closeLayer(holder[0]);
+                if (idx == 0) openItemForm(null); else openAccountForm(null);
+            });
+            LinearLayout.LayoutParams op = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) op.topMargin = dp(12);
+            body.addView(option, op);
+        }
+        TextView cancelBtn = secondaryBtn("取消", textColor());
+        CappedLayout panel = sheetSkeleton("记一笔", body, cancelBtn, holder,
+                MascotView.WAVE);
+        holder[0] = pushLayer(panel, true, null);
+        cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
+    }
+
+    /** 细线图标（Canvas 绘制）：首页/物品盒/账号人像/搜索/备份托盘。 */
+    private class NavIconView extends View {
+        static final int HOME = 0, BOX = 1, PERSON = 2, SEARCH = 3, BACKUP = 4,
+                BELL = 5, LOCK = 6;
+        private final int type;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        NavIconView(int type) {
+            super(MainActivity.this);
+            this.type = type;
+            setClickable(false);
+            setFocusable(false);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setColor(int color) {
+            paint.setColor(color);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float s = Math.min(w, h) / 24f;
+            canvas.save();
+            canvas.translate((w - 24f * s) / 2f, (h - 24f * s) / 2f);
+            canvas.scale(s, s);
+            paint.setStrokeWidth(1.75f / s); // 统一细线：任意图标尺寸下线宽约 1.75dp
+            Path p = new Path();
+            switch (type) {
+                case HOME:
+                    p.moveTo(4f, 11f);
+                    p.lineTo(12f, 4f);
+                    p.lineTo(20f, 11f);
+                    p.moveTo(6.5f, 9.5f);
+                    p.lineTo(6.5f, 20f);
+                    p.lineTo(17.5f, 20f);
+                    p.lineTo(17.5f, 9.5f);
+                    canvas.drawPath(p, paint);
+                    canvas.drawLine(10f, 20f, 10f, 15f, paint);
+                    canvas.drawLine(14f, 20f, 14f, 15f, paint);
+                    canvas.drawLine(10f, 15f, 14f, 15f, paint);
+                    break;
+                case BOX:
+                    p.moveTo(12f, 3.5f);
+                    p.lineTo(20f, 7.5f);
+                    p.lineTo(20f, 16.5f);
+                    p.lineTo(12f, 20.5f);
+                    p.lineTo(4f, 16.5f);
+                    p.lineTo(4f, 7.5f);
+                    p.close();
+                    p.moveTo(4f, 7.5f);
+                    p.lineTo(12f, 11.5f);
+                    p.lineTo(20f, 7.5f);
+                    p.moveTo(12f, 11.5f);
+                    p.lineTo(12f, 20.5f);
+                    canvas.drawPath(p, paint);
+                    break;
+                case PERSON:
+                    canvas.drawCircle(12f, 8f, 4f, paint);
+                    p.moveTo(4.5f, 20.5f);
+                    p.cubicTo(5.5f, 15.5f, 8.5f, 13.5f, 12f, 13.5f);
+                    p.cubicTo(15.5f, 13.5f, 18.5f, 15.5f, 19.5f, 20.5f);
+                    canvas.drawPath(p, paint);
+                    break;
+                case SEARCH:
+                    canvas.drawCircle(10.5f, 10.5f, 6.5f, paint);
+                    canvas.drawLine(15.5f, 15.5f, 20.5f, 20.5f, paint);
+                    break;
+                case BELL:
+                    p.moveTo(6f, 16.5f);
+                    p.cubicTo(6f, 10f, 8f, 5.5f, 12f, 5.5f);
+                    p.cubicTo(16f, 5.5f, 18f, 10f, 18f, 16.5f);
+                    p.lineTo(19.5f, 19f);
+                    p.lineTo(4.5f, 19f);
+                    p.close();
+                    canvas.drawPath(p, paint);
+                    canvas.drawLine(12f, 3.2f, 12f, 5.5f, paint);
+                    p.reset();
+                    p.moveTo(9.8f, 21.2f);
+                    p.cubicTo(10.4f, 22.2f, 13.6f, 22.2f, 14.2f, 21.2f);
+                    canvas.drawPath(p, paint);
+                    break;
+                case LOCK:
+                    p.moveTo(8f, 10.5f);
+                    p.lineTo(8f, 7.5f);
+                    p.cubicTo(8f, 4.8f, 9.8f, 3.2f, 12f, 3.2f);
+                    p.cubicTo(14.2f, 3.2f, 16f, 4.8f, 16f, 7.5f);
+                    p.lineTo(16f, 10.5f);
+                    canvas.drawPath(p, paint);
+                    canvas.drawRoundRect(5.5f, 10.5f, 18.5f, 20.5f, 2.5f, 2.5f, paint);
+                    canvas.drawCircle(12f, 15.5f, 1.1f, paint);
+                    break;
+                default: // BACKUP：上箭头 + 托盘
+                    canvas.drawLine(12f, 15f, 12f, 4f, paint);
+                    p.moveTo(7f, 8.5f);
+                    p.lineTo(12f, 3.5f);
+                    p.lineTo(17f, 8.5f);
+                    p.moveTo(4f, 15f);
+                    p.lineTo(4f, 20f);
+                    p.lineTo(20f, 20f);
+                    p.lineTo(20f, 15f);
+                    canvas.drawPath(p, paint);
+                    break;
+            }
+            canvas.restore();
+        }
+    }
+
+    /** 分类筛选行：全部 + 未分类（有没填分类的才出）+ 已有分类（带件数），选中高亮。 */
+    private void refreshCategoryChips() {
+        if (categoryScroll == null) return;
+        java.util.List<String> cats = new ArrayList<>();
+        boolean hasUncategorized = false;
+        for (Store.Item it : store.items) {
+            cats.add(it.category);
+            if (Logic.isUncategorized(it.category)) hasUncategorized = true;
+        }
+        java.util.List<String> distinct = Logic.distinctCategories(cats);
+        if (tab != TAB_ITEMS) {
+            categoryScroll.setVisibility(View.GONE);
+            return;
+        }
+        if (distinct.isEmpty() && !hasUncategorized) {
+            categoryFilter = "";
+            categoryScroll.setVisibility(View.GONE);
+            return;
+        }
+        // 当前筛选已不存在（分类补完/删光）自动回全部，不留假空列表
+        if (Logic.UNCATEGORIZED_FILTER.equals(categoryFilter)) {
+            if (!hasUncategorized) categoryFilter = "";
+        } else if (!categoryFilter.isEmpty() && !distinct.contains(categoryFilter)) {
+            categoryFilter = "";
+        }
+        categoryScroll.setVisibility(View.VISIBLE);
+        categoryRow.removeAllViews();
+        java.util.List<String> labels = new ArrayList<>();
+        labels.add("");
+        if (hasUncategorized) labels.add(Logic.UNCATEGORIZED_FILTER);
+        labels.addAll(distinct);
+        for (String cat : labels) {
+            final String c = cat;
+            int count = 0;
+            for (Store.Item it : store.items) {
+                if (statusMode == 1 && it.retired) continue;
+                if (statusMode == 2 && !it.retired) continue;
+                if (Logic.categoryFilterMatches(c, it.category)) count++;
+            }
+            boolean sel = c.equals(categoryFilter);
+            TextView chip = tv("", 13, sel ? selText() : dimColor(), true);
+            String chipName = Logic.categoryFilterLabel(c);
+            android.text.SpannableString chipText =
+                    new android.text.SpannableString(chipName + " " + count);
+            chipText.setSpan(new android.text.style.ForegroundColorSpan(
+                    sel ? (dark ? 0xB3141310 : 0xB3FFFFFF) : dimColor()),
+                    chipName.length(), chipText.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            chip.setText(chipText);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setPadding(dp(16), 0, dp(16), 0);
+            chip.setBackground(ripple(chipBg(sel)));
+            applyPress(chip);
+            chip.setContentDescription("按分类筛选：" + chipName);
+            chip.setOnClickListener(v -> {
+                if (c.equals(categoryFilter)) return;
+                categoryFilter = c;
+                refreshCategoryChips();
+                refreshList(true);
+            });
+            // 视觉高 36，热区高 44：外层容器居中承载
+            FrameLayout chipWrap = new FrameLayout(this);
+            chipWrap.addView(chip, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36),
+                    Gravity.CENTER_VERTICAL));
+            chipWrap.setOnClickListener(v -> chip.performClick());
+            LinearLayout.LayoutParams cp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+            if (categoryRow.getChildCount() > 0) cp.leftMargin = dp(8);
+            categoryRow.addView(chipWrap, cp);
+        }
+    }
+
+    /** 概览排版式：一个主数 L1 + 一行副信息 L3 + 可选提示行，无卡无格。 */
     private void refreshOverview() {
         for (ValueAnimator a : overviewAnimators) a.cancel();
         overviewAnimators.clear();
         overviewBox.removeAllViews();
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setBackground(glass(28, dark ? 165 : 200));
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        card.setElevation(dp(2));
         boolean sameTab = overviewInit && prevOvTab == tab;
-        if (tab == 0) {
-            // 口径：总价值与全部日均只计在用物品；已退役单列件数，不计入。
+        // 参考 My Files：浅灰大卡内超大数字 + 黑胶囊，右侧鸭子
+        FrameLayout ovCard = new FrameLayout(this);
+        ovCard.setBackground(solid(cardColor(), 28));
+        LinearLayout ovCol = new LinearLayout(this);
+        ovCol.setOrientation(LinearLayout.VERTICAL);
+        ovCol.setPadding(dp(20), dp(18), dp(104), dp(18));
+        ovCard.addView(ovCol, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        MascotView ovDuck = new MascotView(this, MascotView.MAGNIFIER);
+        FrameLayout.LayoutParams ovDuckP = new FrameLayout.LayoutParams(dp(104), dp(104));
+        ovDuckP.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+        ovDuckP.rightMargin = dp(6);
+        ovCard.addView(ovDuck, ovDuckP);
+        overviewBox.addView(ovCard, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView hero = tv("", 40, textColor(), true);
+        hero.setSingleLine(true);
+        hero.setTag("ovbig");
+        ovCol.addView(hero, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (tab == TAB_ITEMS) {
+            // 口径：总价值与日均只计在用物品；已退役单列件数，不计入。
             double total = 0, dailyTotal = 0;
             int activeCount = 0, retiredCount = 0;
             long today = todayEpochDay();
@@ -820,66 +2139,121 @@ public class MainActivity extends Activity {
                 total += it.value;
                 dailyTotal += it.daily(today);
             }
-            View c1 = statCell(activeCount + " 件", "在用物品");
-            View c2 = statCell(Logic.formatMoney(total), "在用总价值");
-            View c3 = statCell(Logic.formatDaily(dailyTotal) + "/天", "在用日均合计");
-            card.addView(c1, weighted()); card.addView(c2, weighted()); card.addView(c3, weighted());
-            if (sameTab) {
-                animateStat((TextView) ((LinearLayout) c1).getChildAt(0),
-                        prevOvCount, activeCount, 2, " 件");
-                animateStat((TextView) ((LinearLayout) c2).getChildAt(0),
-                        prevOvTotal, total, 0, "");
-                animateStat((TextView) ((LinearLayout) c3).getChildAt(0),
-                        prevOvDaily, dailyTotal, 1, "/天");
-            }
+            hero.setText(Logic.formatDaily(dailyTotal) + "/天");
+            fitHeroText(hero, hero.getText().toString());
+            if (sameTab) animateStat(hero, prevOvDaily, dailyTotal, 1, "/天");
             prevOvCount = activeCount; prevOvTotal = total; prevOvDaily = dailyTotal;
+            TextView sub = tv("在用 " + activeCount + " 件 · 总价值 "
+                    + Logic.formatMoney(total), 13, dimColor(), false);
+            ovCol.addView(sub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
+            int expiring = 0;
+            for (Store.Item it : store.items) {
+                if (!it.retired && it.hasWarranty()) {
+                    long left = Logic.warrantyDaysLeft(it.warrantyEpochDay(), today);
+                    if (left >= 0 && left <= 30) expiring++;
+                }
+            }
+            if (expiring > 0) {
+                TextView wnote = tv("● " + expiring + " 件保修 30 天内到期",
+                        13, accentText(), true);
+                ovCol.addView(wnote, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+            }
+            if (retiredCount > 0) {
+                TextView note = tv("已退役 " + retiredCount + " 件 · 日均冻结，不计入",
+                        13, dimColor(), false);
+                ovCol.addView(note, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+            }
         } else {
             // 口径：四种方式各显示「不同标识本身有几个」（跨账号汇总、规范化去重），
-            // 不是绑了该方式的 App 数；同一号码绑多个 App 只计 1。
+            // 不是绑了该方式的账号数；同一号码绑多个账号只计 1。
             java.util.List<java.util.List<String>[]> allIds = new java.util.ArrayList<>();
             for (Store.Account ac : store.accounts) allIds.add(ac.identifierLists);
             int[] per = Logic.distinctIdentifierCounts(allIds);
-            View c1 = statCell(store.accounts.size() + " 个", "账号");
-            card.addView(c1, weighted(0.65f));
-            card.addView(statCell("QQ " + per[0] + " · 手机号 " + per[1],
-                    "不同标识个数", 11), weighted(1.2f));
-            card.addView(statCell("微信 " + per[2] + " · 邮箱 " + per[3],
-                    "不同标识个数", 11), weighted(1.2f));
-            if (sameTab) {
-                animateStat((TextView) ((LinearLayout) c1).getChildAt(0),
-                        prevOvCount, store.accounts.size(), 2, " 个");
-            }
+            hero.setText(store.accounts.size() + " 个账号");
+            fitHeroText(hero, hero.getText().toString());
+            if (sameTab) animateStat(hero, prevOvCount, store.accounts.size(), 2, " 个账号");
             prevOvCount = store.accounts.size();
+            TextView sub = tv("不同标识：QQ " + per[0] + " · 手机号 " + per[1]
+                    + " · 微信 " + per[2] + " · 邮箱 " + per[3], 13, dimColor(), false);
+            ovCol.addView(sub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
         }
+        LinearLayout capsuleRow = new LinearLayout(this);
+        capsuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView addCapsule = tv(tab == TAB_ACCOUNT ? "记账号" : "记物品",
+                15, selText(), true);
+        addCapsule.setGravity(Gravity.CENTER);
+        addCapsule.setSingleLine(true);
+        addCapsule.setPadding(dp(24), 0, dp(24), 0);
+        addCapsule.setBackground(ripple(solid(selBg(), 999)));
+        addCapsule.setContentDescription(tab == TAB_ACCOUNT ? "添加账号" : "添加物品");
+        applyPress(addCapsule);
+        addCapsule.setOnClickListener(v -> {
+            if (tab == TAB_ACCOUNT) openAccountForm(null); else openItemForm(null);
+        });
+        capsuleRow.addView(addCapsule, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)));
+        TextView backupCapsule = tv("备份", 15, textColor(), true);
+        backupCapsule.setGravity(Gravity.CENTER);
+        backupCapsule.setSingleLine(true);
+        backupCapsule.setPadding(dp(24), 0, dp(24), 0);
+        backupCapsule.setBackground(ripple(chipBg(false)));
+        backupCapsule.setContentDescription("备份导出导入");
+        applyPress(backupCapsule);
+        backupCapsule.setOnClickListener(v -> openBackupMenu());
+        LinearLayout.LayoutParams bcp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46));
+        bcp.leftMargin = dp(10);
+        capsuleRow.addView(backupCapsule, bcp);
+        ovCol.addView(capsuleRow, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0));
         prevOvTab = tab;
         overviewInit = true;
-        overviewBox.addView(card, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 16, 8, 16, 0));
-        if (tab == 0) {
-            int rc = 0;
-            for (Store.Item it : store.items) if (it.retired) rc++;
-            if (rc > 0) {
-                TextView note = tv("已退役 " + rc + " 件 · 日均冻结在退役日，不计入上面的总价值与日均",
-                        12, dimColor(), false);
-                note.setPadding(dp(20), dp(7), dp(20), 0);
-                overviewBox.addView(note, lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-        }
     }
 
-    /** 概览数字滚动到新值（type 0=总价 1=日均 2=计数），300ms 减速，可打断。 */
+    /** 主数过长阶梯降字 40→34→28，下限 28，永不截断。 */
+    private void fitHeroText(TextView v, String text) {
+        fitBigText(v, text, 40);
+    }
+
+    /** 大数字实测降字：Paint.measureText 按可用宽逐档（2sp）降，下限 18sp 不硬裁。 */
+    private void fitBigText(TextView v, String text, float base) {
+        String t = text == null ? "" : text;
+        // 可用宽：已布局用实际宽；未布局按屏宽扣页边距（首页卡再扣卡内边距）
+        int avail;
+        if (v.getWidth() > 0) {
+            avail = v.getWidth() - v.getPaddingLeft() - v.getPaddingRight();
+        } else {
+            int padDp = "ovbig".equals(v.getTag()) ? 175 : 40;
+            avail = getResources().getDisplayMetrics().widthPixels
+                    - insetLeft - insetRight - dp(padDp);
+        }
+        if (avail <= 0) { v.setTextSize(base); return; }
+        Paint paint = new Paint(v.getPaint());
+        paint.setTypeface(v.getTypeface());
+        float scaledDensity = getResources().getDisplayMetrics().scaledDensity;
+        float size = base;
+        while (size > 18f) {
+            paint.setTextSize(size * scaledDensity);
+            if (paint.measureText(t) <= avail) break;
+            size = Math.max(18f, size - 2f);
+        }
+        v.setTextSize(size);
+    }
+
+    /** 概览主数滚动到新值（type 1=日均 2=计数），300ms，可打断。 */
     private void animateStat(final TextView v, final double from, final double to,
                              final int type, final String suffix) {
         if (Math.abs(from - to) < 0.0001) return;
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
         va.setDuration(300);
-        va.setInterpolator(new DecelerateInterpolator());
+        va.setInterpolator(ENTER);
         va.addUpdateListener(a -> {
             double cur = from + (to - from) * (Float) a.getAnimatedValue();
-            if (type == 0) v.setText(Logic.formatMoney(cur));
-            else if (type == 1) v.setText(Logic.formatDaily(cur) + suffix);
+            if (type == 1) v.setText(Logic.formatDaily(cur) + suffix);
             else v.setText(Math.round(cur) + suffix);
+            fitHeroText(v, v.getText().toString());
         });
         overviewAnimators.add(va);
         va.start();
@@ -893,30 +2267,16 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    private View statCell(String value, String label) { return statCell(value, label, 13); }
-
-    private View statCell(String value, String label, int minSp) {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        TextView v = tv(value, 19, textColor(), true);
-        v.setSingleLine(true);
-        v.setEllipsize(TextUtils.TruncateAt.END);
-        v.setAutoSizeTextTypeUniformWithConfiguration(minSp, 19, 1,
-                TypedValue.COMPLEX_UNIT_SP);
-        TextView l = tv(label, 12, dimColor(), false);
-        c.addView(v);
-        c.addView(l, lpM(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 3, 0, 0));
-        return c;
-    }
-
     // ---------- 列表 ----------
     private boolean listAnimate;
 
     private void refreshList(boolean animate) {
+        if (tab == TAB_HOME) { refreshHome(false); return; }
+        if (tab == TAB_SEARCH) { refreshSearchResults(); return; }
         int scrollY = listScroll.getScrollY();
         listAnimate = animate;
         listBox.removeAllViews();
-        if (tab == 0) refreshItemList(); else refreshAccountList();
+        if (tab == TAB_ITEMS) refreshItemList(); else refreshAccountList();
         listAnimate = false;
         if (highlightId != null) {
             // 新增落位：滚到新条目并脉冲高亮
@@ -927,9 +2287,9 @@ public class MainActivity extends Activity {
                     View c = listBox.getChildAt(i);
                     if (hid.equals(c.getTag())) {
                         listScroll.smoothScrollTo(0, Math.max(0, c.getTop() - dp(12)));
-                        c.setScaleX(0.96f); c.setScaleY(0.96f);
+                        c.setScaleX(0.98f); c.setScaleY(0.98f);
                         c.animate().scaleX(1f).scaleY(1f).setDuration(300)
-                                .setInterpolator(new DecelerateInterpolator()).start();
+                                .setInterpolator(ENTER).start();
                         break;
                     }
                 }
@@ -939,18 +2299,20 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 列表条目入场：逐条淡入上浮（前 10 条错峰，其余直接显示防长列表拖沓）。 */
+    /** 列表条目入场：前 8 条错峰淡入上浮 12（滚动本身不做逐项入场）。 */
     private void staggerIn(View card, int index) {
-        if (!listAnimate || index >= 10) return;
+        if (!listAnimate || index >= 8) return;
         card.setAlpha(0f);
-        card.setTranslationY(dp(18));
-        card.animate().alpha(1f).translationY(0).setDuration(240)
-                .setStartDelay(index * 28L)
-                .setInterpolator(new DecelerateInterpolator()).start();
+        card.setTranslationY(dp(12));
+        card.animate().alpha(1f).translationY(0).setDuration(220)
+                .setStartDelay(index * 24L)
+                .setInterpolator(ENTER).start();
     }
 
     /** 删除收起：先把卡片高度动画收掉，再真正删数据；动画中切页也安全提交。 */
     private void deleteCardCollapse(String id, final Runnable commit) {
+        // 首页/搜索页没有列表卡可收起（listBox 里是旧页残留），直接提交
+        if (tab == TAB_HOME || tab == TAB_SEARCH) { commit.run(); return; }
         View target = null;
         for (int i = 0; i < listBox.getChildCount(); i++) {
             if (id.equals(listBox.getChildAt(i).getTag())) { target = listBox.getChildAt(i); break; }
@@ -958,12 +2320,13 @@ public class MainActivity extends Activity {
         if (target == null || target.getHeight() == 0) { commit.run(); return; }
         final View card = target;
         card.setClickable(false);
+        card.setLongClickable(false);
         final int startH = card.getHeight();
         final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) card.getLayoutParams();
         final int startMargin = lp.bottomMargin;
         ValueAnimator va = ValueAnimator.ofFloat(1f, 0f);
-        va.setDuration(230);
-        va.setInterpolator(new DecelerateInterpolator());
+        va.setDuration(240);
+        va.setInterpolator(ENTER);
         va.addUpdateListener(a -> {
             float f = (Float) a.getAnimatedValue();
             lp.height = Math.max(0, (int) (startH * f));
@@ -989,9 +2352,11 @@ public class MainActivity extends Activity {
         for (Store.Item it : store.items) {
             if (statusMode == 1 && it.retired) continue;
             if (statusMode == 2 && !it.retired) continue;
+            if (!Logic.categoryFilterMatches(categoryFilter, it.category)) continue;
             if (q.isEmpty() || it.name.toLowerCase(Locale.ROOT).contains(q)
                     || it.category.toLowerCase(Locale.ROOT).contains(q)
-                    || it.retireReason.contains(searchText)) out.add(it);
+                    || it.note.toLowerCase(Locale.ROOT).contains(q)
+                    || safeStr(it.retireReason).toLowerCase(Locale.ROOT).contains(q)) out.add(it);
         }
         final long today = todayEpochDay();
         Comparator<Store.Item> cmp;
@@ -1005,88 +2370,130 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    /** 列表副行短日期：同年省略年份，跨年写全。 */
+    private static String shortDate(int y, int m, int d, int curYear) {
+        return y == curYear ? m + "/" + d : Logic.dateLabel(y, m, d);
+    }
+
     private void refreshItemList() {
         List<Store.Item> list = visibleItems();
         countView.setText(list.size() + " / " + store.items.size() + " 件");
         if (list.isEmpty()) {
-            listBox.addView(emptyView(store.items.isEmpty()
-                    ? "还没有物品\n点右上角 ＋ 添加第一件，自动算平均每日价值"
-                    : statusMode == 2 ? "还没有已退役的物品\n编辑物品时可把状态改为已退役"
-                    : statusMode == 1 ? "没有在用物品\n切到「全部」看看已退役的"
-                    : "没搜到匹配的物品\n换个关键词试试", store.items.isEmpty()));
+            if (store.items.isEmpty()) {
+                listBox.addView(emptyView("还没有物品",
+                        "点下方 ＋ 添加第一件，自动算平均每日价值", true));
+            } else if (!searchText.isEmpty()) {
+                listBox.addView(emptyView("没搜到匹配的物品", "换个关键词试试", false));
+            } else if (!categoryFilter.isEmpty()) {
+                listBox.addView(emptyView("「" + Logic.categoryFilterLabel(categoryFilter)
+                                + "」下没有符合的物品",
+                        "换个分类或清除筛选看看", false));
+            } else if (statusMode == 2) {
+                listBox.addView(emptyView("还没有已退役的物品",
+                        "编辑物品时可把状态改为已退役", false));
+            } else {
+                listBox.addView(emptyView("没有在用物品", "切到「全部」看看已退役的", false));
+            }
             return;
         }
         long today = todayEpochDay();
+        listBox.addView(groupTitle("物品 ITEMS"));
         int index = 0;
         for (Store.Item it : list) {
             long held = it.heldDays(today);       // 退役冻结在退役日
             double daily = it.daily(today);
-            LinearLayout card = cardRow();
-            card.addView(itemThumb(it, 58), lp(dp(58), dp(58)));
+            LinearLayout card = listRow();
+            card.addView(itemThumb(it, 44), lp(dp(44), dp(44)));
             LinearLayout mid = new LinearLayout(this);
             mid.setOrientation(LinearLayout.VERTICAL);
-            TextView name = tv(it.name + (it.retired ? "  · 已退役" : ""), 17,
-                    it.retired ? dimColor() : textColor(), true);
-            name.setSingleLine(true);
+            TextView name = tv("", 16, textColor(), true);
+            if (it.retired) {
+                android.text.SpannableString ns =
+                        new android.text.SpannableString(it.name + " · 已退役");
+                ns.setSpan(new android.text.style.ForegroundColorSpan(dimColor()),
+                        it.name.length(), ns.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                name.setText(ns);
+            } else {
+                name.setText(it.name);
+            }
+            name.setMaxLines(2);
             name.setEllipsize(TextUtils.TruncateAt.END);
             mid.addView(name, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
+            // 副行同年只写月日且允许两行：短数据也不再省略号截断
+            int curYear = Logic.ymdFromEpochDay(today)[0];
             String sub = it.retired
-                    ? Logic.dateLabel(it.retireYear, it.retireMonth, it.retireDay) + " 退役"
+                    ? shortDate(it.retireYear, it.retireMonth, it.retireDay, curYear) + " 退役"
                             + (it.retireReason.isEmpty() ? "" : "（" + it.retireReason + "）")
-                            + " · 共持有 " + held + " 天"
-                    : Logic.dateLabel(it.year, it.month, it.day) + " 购买 · 已持有 " + held + " 天"
+                            + " · 共持有" + held + "天"
+                            + (it.category.isEmpty() ? "" : " · " + it.category)
+                    : shortDate(it.year, it.month, it.day, curYear) + " 购买 · 持有" + held + "天"
                             + (it.category.isEmpty() ? "" : " · " + it.category);
             TextView subV = tv(sub, 13, dimColor(), false);
-            subV.setSingleLine(true);
+            subV.setMaxLines(2);
             subV.setEllipsize(TextUtils.TruncateAt.END);
             mid.addView(subV, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
             LinearLayout.LayoutParams mp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
             mp.weight = 1;
-            mp.setMargins(dp(14), 0, dp(10), 0);
+            mp.setMargins(dp(12), 0, dp(12), 0);
             card.addView(mid, mp);
             LinearLayout right = new LinearLayout(this);
             right.setOrientation(LinearLayout.VERTICAL);
             right.setGravity(Gravity.END);
-            // 金额列完整显示：右对齐 + 自适应字号（长金额先缩字号不截断），
-            // mid 列 weight=1 且子项 MATCH_PARENT 省略，名称让位不挤金额。
-            TextView d = tv(Logic.formatDaily(daily) + "/天", 17,
-                    it.retired ? dimColor() : accentText(), true);
+            // 金额墨黑完整显示：右对齐 + 自适应字号下限 13，名称让位不挤金额。
+            TextView d = tv(daily < 0 ? "净赚 " + Logic.formatMoney(-daily * held)
+                    : Logic.formatDaily(daily) + "/天", 16,
+                    it.retired ? dimColor() : textColor(), true);
             d.setSingleLine(true);
             d.setGravity(Gravity.END);
-            d.setAutoSizeTextTypeUniformWithConfiguration(12, 17, 1,
+            d.setMaxWidth(dp(132));
+            d.setAutoSizeTextTypeUniformWithConfiguration(9, 16, 1,
                     TypedValue.COMPLEX_UNIT_SP);
             right.addView(d, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             TextView t = tv("共 " + Logic.formatMoney(it.value), 13, dimColor(), false);
             t.setSingleLine(true);
             t.setGravity(Gravity.END);
-            t.setAutoSizeTextTypeUniformWithConfiguration(11, 13, 1,
+            t.setMaxWidth(dp(132));
+            t.setAutoSizeTextTypeUniformWithConfiguration(8, 13, 1,
                     TypedValue.COMPLEX_UNIT_SP);
             right.addView(t, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
-            LinearLayout.LayoutParams rlp = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.setMargins(dp(4), 0, 0, 0);
-            card.addView(right, rlp);
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+            card.addView(right, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
             card.setTag(it.id);
             card.setOnClickListener(v -> openItemDetail(it));
-            listBox.addView(card, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 12));
+            card.setOnLongClickListener(v -> { openItemMenu(it); return true; });
+            LinearLayout.LayoutParams cardLp =
+                    lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.bottomMargin = dp(10);
+            listBox.addView(card, cardLp);
             staggerIn(card, index++);
         }
     }
 
     private List<Store.Account> visibleAccounts() {
         List<Store.Account> out = new ArrayList<>();
-        String q = searchText.toLowerCase(Locale.ROOT);
+        final String q = searchText.toLowerCase(Locale.ROOT);
         for (Store.Account ac : store.accounts) {
             if (filterMode > 0 && !ac.hasMethod(filterMode - 1)) continue;
-            if (!Logic.accountMatches(ac.appName, ac.identifierLists, q)) continue;
+            if (!Logic.accountMatches(ac.appName, ac.identifierLists,
+                    ac.note, ac.website, q)) continue;
             out.add(ac);
         }
-        Collections.sort(out, Comparator.comparing(a -> a.appName.toLowerCase(Locale.ROOT)));
+        // 置顶优先；搜索时名称命中排在标识/备注命中前；其余按名称序
+        Collections.sort(out, (a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            if (!q.isEmpty()) {
+                int ra = a.appName.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                int rb = b.appName.toLowerCase(Locale.ROOT).contains(q) ? 0 : 1;
+                if (ra != rb) return ra - rb;
+            }
+            return a.appName.toLowerCase(Locale.ROOT)
+                    .compareTo(b.appName.toLowerCase(Locale.ROOT));
+        });
         return out;
     }
 
@@ -1103,125 +2510,188 @@ public class MainActivity extends Activity {
                     if (e != null) slugs.add(e.slug);
                 }
                 IconLib.prewarm(slugs.toArray(new String[0]));
-                if (tab == 1 && layers.isEmpty()) refreshList(false);
+                if ((tab == TAB_ACCOUNT || tab == TAB_SEARCH) && layers.isEmpty()) {
+                    refreshList(false);
+                }
             });
         }
         List<Store.Account> list = visibleAccounts();
         countView.setText(list.size() + " / " + store.accounts.size() + " 个");
         if (list.isEmpty()) {
-            listBox.addView(emptyView(store.accounts.isEmpty()
-                    ? "还没有账号\n点右上角 ＋ 记录一个 App 的注册方式"
-                    : "没有符合条件的账号\n换个关键词或筛选试试", store.accounts.isEmpty()));
+            if (store.accounts.isEmpty()) {
+                listBox.addView(emptyView("还没有账号",
+                        "点下方 ＋ 记录一个账号的注册方式", true));
+            } else {
+                listBox.addView(emptyView("没有符合条件的账号",
+                        "换个关键词或筛选试试", false));
+            }
             return;
         }
+        // 置顶分组（搜索态不分组，避免误导）；取消置顶标签，行高恒定 72
+        boolean grouping = searchText.isEmpty()
+                && list.stream().anyMatch(a -> a.pinned);
+        if (!grouping) listBox.addView(groupTitle("账号 ACCOUNTS"));
         int index = 0;
+        Boolean lastPinned = null;
         for (Store.Account ac : list) {
-            LinearLayout card = cardRow();
-            card.addView(accountTile(ac, 58), lp(dp(58), dp(58)));
+            if (grouping && (lastPinned == null || lastPinned != ac.pinned)) {
+                listBox.addView(groupTitle(ac.pinned ? "置顶" : "全部账号"));
+                lastPinned = ac.pinned;
+            }
+            LinearLayout card = listRow();
+            card.addView(accountTile(ac, 44), lp(dp(44), dp(44)));
             LinearLayout mid = new LinearLayout(this);
             mid.setOrientation(LinearLayout.VERTICAL);
-            TextView name = tv(ac.appName, 17, textColor(), true);
-            name.setSingleLine(true);
+            TextView name = tv(ac.appName, 16, textColor(), true);
+            name.setMaxLines(2);
             name.setEllipsize(TextUtils.TruncateAt.END);
             mid.addView(name, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
-            // 绑定方式小标签（每行最多 2 个，四方式全绑也不横向溢出被裁）
-            LinearLayout tags = new LinearLayout(this);
-            tags.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout tagRow = null;
-            int tagInRow = 0;
-            for (int i = 0; i < 4; i++) {
-                if (!ac.hasMethod(i)) continue;
-                if (tagRow == null || tagInRow >= 2) {
-                    tagRow = new LinearLayout(this);
-                    tagRow.setOrientation(LinearLayout.HORIZONTAL);
-                    tags.addView(tagRow, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 0,
-                            tags.getChildCount() > 0 ? 5 : 0, 0, 0));
-                    tagInRow = 0;
-                }
-                tagInRow++;
-                TextView tag = tv(Logic.METHOD_NAMES[i]
-                        + (Logic.cleanIdentifiers(i, ac.identifierLists[i]).size() > 1
-                                ? " ×" + Logic.cleanIdentifiers(i, ac.identifierLists[i]).size() : ""),
-                        11, Color.WHITE, true);
-                tag.setBackground(solid(tileColor(i), 9));
-                tag.setPadding(dp(7), dp(3), dp(8), dp(3));
-                tag.setCompoundDrawables(methodIcon(i, Color.WHITE, 12), null, null, null);
-                tag.setCompoundDrawablePadding(dp(3));
-                tagRow.addView(tag, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 6, 0));
+            // 副行：标识墨黑在前，方式 dim 在后（取消彩色标签行）
+            String matched = searchText.isEmpty() ? ""
+                    : Logic.matchedIdentifier(ac.identifierLists,
+                            searchText.toLowerCase(Locale.ROOT));
+            TextView subV = tv("", 13, dimColor(), false);
+            if (!matched.isEmpty()) {
+                android.text.SpannableString ss =
+                        new android.text.SpannableString(matched + " · 搜索命中");
+                ss.setSpan(new android.text.style.ForegroundColorSpan(textColor()),
+                        0, matched.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new android.text.style.ForegroundColorSpan(accentText()),
+                        matched.length(), ss.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                subV.setText(ss);
+            } else {
+                subV.setText(accountSubText(ac));
             }
-            mid.addView(tags, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 6, 0, 0));
-            TextView subV = tv(Logic.identifierSummary(ac.identifierLists), 13, dimColor(), false);
-            subV.setSingleLine(true);
-            subV.setEllipsize(TextUtils.TruncateAt.END);
+            subV.setMaxLines(2);
+            subV.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             mid.addView(subV, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
             LinearLayout.LayoutParams mp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
             mp.weight = 1;
-            mp.setMargins(dp(14), 0, dp(6), 0);
+            mp.setMargins(dp(12), 0, dp(8), 0);
             card.addView(mid, mp);
-            TextView chev = tv("›", 22, dimColor(), false);
+            TextView chev = tv("›", 20, dimColor(), false);
             card.addView(chev, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             card.setTag(ac.id);
             card.setOnClickListener(v -> openAccountDetail(ac));
-            listBox.addView(card, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 12));
+            card.setOnLongClickListener(v -> { openAccountMenu(ac); return true; });
+            LinearLayout.LayoutParams cardLp =
+                    lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.bottomMargin = dp(10);
+            listBox.addView(card, cardLp);
             staggerIn(card, index++);
         }
     }
 
-    private LinearLayout cardRow() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(ripple(glass(24, dark ? 150 : 190)));
-        card.setPadding(dp(14), dp(14), dp(16), dp(14));
-        card.setElevation(dp(2));
-        applyPress(card);
-        return card;
+    /** 账号副行：首个标识（墨黑）+ 方式汇总（dim），同方式多标识带个数。 */
+    private CharSequence accountSubText(Store.Account ac) {
+        String first = "";
+        int firstCount = 0;
+        StringBuilder methods = new StringBuilder();
+        for (int i = 0; i < 4; i++) {
+            java.util.List<String> ids = Logic.cleanIdentifiers(i, ac.identifierLists[i]);
+            if (ids.isEmpty()) continue;
+            if (first.isEmpty()) { first = ids.get(0); firstCount = ids.size(); }
+            if (methods.length() > 0) methods.append("、");
+            methods.append(Logic.METHOD_NAMES[i]);
+            if (ids.size() > 1) methods.append(" ×").append(ids.size());
+        }
+        if (first.isEmpty()) return "未记录标识";
+        String head = first + (firstCount > 1 ? " 等 " + firstCount + " 个" : "");
+        String text = head + " · " + methods;
+        android.text.SpannableString ss = new android.text.SpannableString(text);
+        ss.setSpan(new android.text.style.ForegroundColorSpan(textColor()),
+                0, head.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return ss;
     }
 
-    private View emptyView(String text, boolean showAdd) {
+    private TextView groupTitle(String text) {
+        TextView t = tv(text, 11, dimColor(), true);
+        t.setLetterSpacing(0.12f);
+        t.setGravity(Gravity.BOTTOM);
+        t.setPadding(dp(4), dp(10), dp(4), dp(6));
+        t.setMinimumHeight(dp(32));
+        return t;
+    }
+
+    /** 列表行：浅灰卡 28 圆角，只 ripple 不缩放，行高恒定由调用方定 76。 */
+    private LinearLayout listRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(ripple(solid(cardColor(), 28)));
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        row.setMinimumHeight(dp(76));
+        return row;
+    }
+
+    /** 空状态：吉祥物躺平 + 标题/说明 + 行动按钮，底栏上方居中。 */
+    private View emptyView(String title, String desc, boolean showAdd) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setBackground(glass(28, dark ? 140 : 180));
-        box.setPadding(dp(24), dp(40), dp(24), dp(40));
-        ImageView illo = new ImageView(this);
-        illo.setImageResource(tab == 0 ? R.drawable.empty_items : R.drawable.empty_accounts);
-        illo.setAlpha(dark ? 0.85f : 1f);
-        box.addView(illo, lp(dp(132), dp(99)));
-        TextView t = tv(text, 15, dimColor(), false);
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(20), dp(16), dp(20), dp(16));
+        box.addView(new MascotView(this, MascotView.LIE), lp(dp(104), dp(104)));
+        TextView t = tv(title, 17, textColor(), true);
         t.setGravity(Gravity.CENTER);
-        t.setLineSpacing(dp(4), 1f);
         box.addView(t, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0));
-        if (listAnimate) {
-            box.setAlpha(0f);
-            box.setTranslationY(dp(14));
-            box.animate().alpha(1f).translationY(0).setDuration(260)
-                    .setInterpolator(new DecelerateInterpolator()).start();
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
+        TextView d = tv(desc, 13, dimColor(), false);
+        d.setGravity(Gravity.CENTER);
+        box.addView(d, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 8, 8, 8, 0));
+        boolean filtered = !searchText.isEmpty()
+                || (tab == TAB_ITEMS && (statusMode != 0 || !categoryFilter.isEmpty()))
+                || (tab == TAB_ACCOUNT && filterMode != 0);
+        if (!showAdd && filtered) {
+            TextView clearBtn = secondaryBtn("清除搜索/筛选", textColor());
+            clearBtn.setOnClickListener(v -> {
+                searchText = ""; searchByTab[tab] = "";
+                statusMode = 0; filterMode = 0; categoryFilter = "";
+                suppressSearchWatcher = true;
+                searchView.setText("");
+                suppressSearchWatcher = false;
+                clearSearchBtn.setVisibility(View.GONE);
+                refreshAll(true);
+            });
+            LinearLayout.LayoutParams cbp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+            cbp.topMargin = dp(16);
+            box.addView(clearBtn, cbp);
         }
         if (showAdd) {
-            TextView btn = primaryBtn(tab == 0 ? "添加物品" : "添加账号");
+            TextView btn = primaryBtn(tab == TAB_ACCOUNT ? "添加账号" : "添加物品");
+            btn.setMinimumWidth(dp(168));
             btn.setOnClickListener(v -> {
-                if (tab == 0) openItemForm(null); else openAccountForm(null);
+                if (tab == TAB_ACCOUNT) openAccountForm(null); else openItemForm(null);
             });
-            box.addView(btn, lpM(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 20, 0, 0));
+            LinearLayout.LayoutParams bbp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+            bbp.topMargin = dp(16);
+            box.addView(btn, bbp);
         }
-        LinearLayout.LayoutParams p = lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 24, 0, 0);
-        box.setLayoutParams(p);
+        if (listAnimate) {
+            box.setAlpha(0f);
+            box.setTranslationY(dp(12));
+            box.animate().alpha(1f).translationY(0).setDuration(220)
+                    .setInterpolator(ENTER).start();
+        }
+        // 在列表可视区居中偏上，按钮完整露出在底栏上方
+        // （视口延伸到导航栏后，须再扣导航栏 inset，否则按钮被底栏压）
+        // listBox 已有底部留白避底栏，这里不再双扣：空状态整块
+        // 必须落在底栏上方可见区内，按钮首屏完整露出不用滚
+        int avail = listScroll != null ? listScroll.getHeight() : 0;
+        box.setMinimumHeight(avail > dp(200)
+                ? Math.max(dp(210), avail - dp(190) - insetBottomNav) : dp(320));
+        box.post(() -> {
+            if (listScroll != null && listScroll.getHeight() > dp(200)) {
+                box.setMinimumHeight(Math.max(dp(210),
+                        listScroll.getHeight() - dp(190) - insetBottomNav));
+            }
+        });
+        box.setLayoutParams(lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         return box;
-    }
-
-    private int tileColor(int i) {
-        int[] c = {0xFF0277BD, 0xFF1B7A43, 0xFF067A46, 0xFFB25E00}; // 白字对比度 >=4.67
-        return c[i % 4];
     }
 
     private static final int[] METHOD_ICONS = {
@@ -1237,12 +2707,11 @@ public class MainActivity extends Activity {
 
     private View letterTile(String name, int sizeDp) {
         TextView t = tv(Logic.firstGlyph(name),
-                sizeDp * 0.42f, Color.WHITE, true);
+                sizeDp >= 48 ? 20 : sizeDp >= 36 ? 18 : 15, textColor(), true);
         t.setGravity(Gravity.CENTER);
-        int[] g = TILE_GRADIENTS[Logic.tileIndex(name, TILE_GRADIENTS.length)];
-        GradientDrawable gd = new GradientDrawable(GradientDrawable.Orientation.TL_BR, g);
-        gd.setCornerRadius(dp(16));
-        t.setBackground(gd);
+        int tint = dark ? fillColor()
+                : TILE_TINTS[Logic.tileIndex(name, TILE_TINTS.length)];
+        t.setBackground(solid(tint, 16));
         return t;
     }
 
@@ -1267,29 +2736,37 @@ public class MainActivity extends Activity {
         if (guarded("iconPicker")) return;
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        final EditText searchIn = input("搜索图标：支付宝 / 微信 / GitHub…",
+        final EditText searchIn = input("搜索图标",
                 InputType.TYPE_CLASS_TEXT, 40);
         searchIn.setSingleLine(true);
-        body.addView(searchIn, lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        searchIn.setPadding(dp(40), dp(12), dp(16), dp(12));
+        FrameLayout searchWrap = new FrameLayout(this);
+        searchWrap.addView(searchIn, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        ImageView searchIcon = new ImageView(this);
+        searchIcon.setImageResource(R.drawable.ic_search);
+        searchIcon.setColorFilter(dimColor());
+        searchIcon.setClickable(false);
+        FrameLayout.LayoutParams sip = new FrameLayout.LayoutParams(dp(20), dp(20));
+        sip.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        sip.leftMargin = dp(12);
+        searchWrap.addView(searchIcon, sip);
+        body.addView(searchWrap, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         TextView hint = tv(IconLib.isLoaded()
-                ? "图标库 " + IconLib.count() + " 个，离线可用；点一个选用"
-                : "图标库加载中…", 12, dimColor(), false);
-        hint.setPadding(dp(4), dp(10), dp(4), dp(6));
+                ? "图标库 " + IconLib.count() + " 个 · 离线可用"
+                : "图标库加载中…", 13, dimColor(), false);
+        hint.setPadding(0, dp(12), 0, dp(8));
         body.addView(hint);
         final LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         body.addView(grid, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         final Layer[] holder = new Layer[1];
-        TextView closeBtn = glassBtn("取消", dimColor());
-        TextView doneBtn = primaryBtn("完成");
-        CappedLayout panel = sheetSkeleton("选择图标", body,
-                footerPair(closeBtn, doneBtn), holder);
+        TextView closeBtn = secondaryBtn("取消", textColor());
+        CappedLayout panel = sheetSkeleton("选择图标", body, closeBtn, holder);
         // 浏览型弹层不自动弹键盘遮网格；点搜索框再打字，关层恢复表单字段
         holder[0] = pushLayer(panel, true, null);
         closeBtn.setOnClickListener(v -> closeLayer(holder[0]));
-        doneBtn.setOnClickListener(v -> closeLayer(holder[0]));
 
         final Runnable render = () -> {
             grid.removeAllViews();
@@ -1307,7 +2784,7 @@ public class MainActivity extends Activity {
                 results = IconMatch.search(q, IconLib.entries(), IconLib.bySlug(), 60);
             }
             if (results.isEmpty()) {
-                TextView none = tv("没找到这个图标，换个名字试试", 14, dimColor(), false);
+                TextView none = tv("没找到这个图标，换个名字试试", 16, dimColor(), false);
                 none.setGravity(Gravity.CENTER);
                 none.setPadding(0, dp(24), 0, dp(24));
                 grid.addView(none);
@@ -1321,17 +2798,17 @@ public class MainActivity extends Activity {
                     LinearLayout cell = new LinearLayout(this);
                     cell.setOrientation(LinearLayout.VERTICAL);
                     cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                    cell.setPadding(dp(2), dp(8), dp(2), dp(8));
+                    cell.setPadding(dp(4), dp(8), dp(4), dp(8));
                     if (i + j < results.size()) {
                         final IconMatch.Entry e = results.get(i + j);
-                        cell.addView(new IconLib.TileView(this, e), lp(dp(52), dp(52)));
-                        TextView label = tv(e.title, 11, dimColor(), false);
+                        cell.addView(new IconLib.TileView(this, e), lp(dp(48), dp(48)));
+                        TextView label = tv(e.title, 13, dimColor(), false);
                         label.setSingleLine(true);
                         label.setEllipsize(TextUtils.TruncateAt.END);
                         label.setGravity(Gravity.CENTER);
                         cell.addView(label, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 5, 0, 0));
-                        cell.setBackground(ripple(glass(18, dark ? 90 : 140)));
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 0));
+                        cell.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
                         applyPress(cell);
                         cell.setOnClickListener(v -> {
                             onPick.accept(e);
@@ -1350,7 +2827,7 @@ public class MainActivity extends Activity {
         render.run();
         if (!IconLib.isLoaded()) {
             IconLib.ensureLoaded(this, () -> {
-                hint.setText("图标库 " + IconLib.count() + " 个，离线可用；点一个选用");
+                hint.setText("图标库 " + IconLib.count() + " 个 · 离线可用");
                 render.run();
             });
         }
@@ -1455,7 +2932,7 @@ public class MainActivity extends Activity {
                 if (key.equals(iv.getTag())) {
                     iv.setAlpha(0.35f);
                     iv.setImageBitmap(result);
-                    iv.animate().alpha(1f).setDuration(200).start();
+                    iv.animate().alpha(1f).setDuration(200).setInterpolator(ENTER).start();
                 }
             });
         });
@@ -1689,6 +3166,9 @@ public class MainActivity extends Activity {
         View previousFocus;   // 打开前在下层弹层里的焦点字段（关层时恢复；一级搜索框不记）
         int previousSelection; // 恢复时光标位置，不甩到末尾
         boolean focusFirstInput; // 表单类弹层打开后首字段获焦弹键盘
+        java.util.function.BooleanSupplier dirtyCheck; // 表单未保存改动检测
+        boolean forceClose;      // 已确认放弃修改，关层不再拦截
+        boolean returnFocusToSearch; // 详情层：关回搜索页时恢复搜索框聚焦
     }
 
     private final List<Layer> layers = new ArrayList<>();
@@ -1696,11 +3176,12 @@ public class MainActivity extends Activity {
     /** 高度封顶容器：小屏/横屏/键盘弹起时内容滚动、底部按钮始终可达。 */
     private class CappedLayout extends LinearLayout {
         float maxFraction = 0.94f;
+        int minCapDp = 0; // 底部弹层设下限：键盘很高时 body 也不许塌成 0
         CappedLayout() { super(MainActivity.this); setOrientation(VERTICAL); }
         @Override
         protected void onMeasure(int wSpec, int hSpec) {
             int avail = MeasureSpec.getSize(hSpec);
-            int cap = (int) (avail * maxFraction);
+            int cap = Math.max((int) (avail * maxFraction), dp(minCapDp));
             int capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST);
             super.onMeasure(wSpec, capped);
         }
@@ -1745,11 +3226,10 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         if (sheet) {
-            pp.gravity = Gravity.BOTTOM;
-            pp.leftMargin = dp(10); pp.rightMargin = dp(10); pp.bottomMargin = dp(10);
+            pp.gravity = Gravity.BOTTOM; // 贴底全宽，不再漂浮留边
         } else {
             pp.gravity = Gravity.CENTER;
-            pp.leftMargin = dp(28); pp.rightMargin = dp(28);
+            pp.leftMargin = dp(32); pp.rightMargin = dp(32);
         }
         overlay.addView(panel, pp);
         layer.overlay = overlay;
@@ -1767,6 +3247,7 @@ public class MainActivity extends Activity {
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         syncChromeVisibility();
+        syncUndoBarVisibility(); // 有弹层时撤销条临时隐藏，不压弹层底栏
         attachFocusScroll(panel);
         if (focusFirstInput) {
             // 等面板挂上窗口再聚焦；用户已先点别的字段则不抢
@@ -1783,7 +3264,7 @@ public class MainActivity extends Activity {
             }, 80);
         }
         // 入场动画（等首次布局拿到面板高度再滑入，避免 height=0 时动画失效）
-        animateScrim(layer, 0, dark ? 150 : 110, 220);
+        animateScrim(layer, 0, dark ? 150 : 110, sheet ? 280 : 200);
         if (sheet) panel.setAlpha(0f);
         panel.getViewTreeObserver().addOnGlobalLayoutListener(
                 new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
@@ -1794,12 +3275,12 @@ public class MainActivity extends Activity {
                             panel.setAlpha(1f);
                             panel.setTranslationY(panel.getHeight() + dp(30));
                             panel.animate().translationY(0).setDuration(280)
-                                    .setInterpolator(new DecelerateInterpolator()).start();
+                                    .setInterpolator(ENTER).start();
                         } else {
                             panel.setAlpha(0f);
-                            panel.setScaleX(0.92f); panel.setScaleY(0.92f);
-                            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
-                                    .setInterpolator(new DecelerateInterpolator()).start();
+                            panel.setScaleX(0.96f); panel.setScaleY(0.96f);
+                            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200)
+                                    .setInterpolator(ENTER).start();
                         }
                     }
                 });
@@ -1807,7 +3288,6 @@ public class MainActivity extends Activity {
     }
 
     private void attachFocusScroll(View v) {
-        if (v instanceof DatePicker) return; // 不覆盖转轮内部焦点监听
         if (v instanceof EditText) {
             final EditText et = (EditText) v;
             et.setOnFocusChangeListener((view, hasFocus) -> {
@@ -1822,10 +3302,10 @@ public class MainActivity extends Activity {
                         view.getLocationOnScreen(loc);
                         int[] sloc = new int[2];
                         p.getLocationOnScreen(sloc);
-                        int target = ((ScrollView) p).getScrollY() + (loc[1] - sloc[1]) - dp(70);
+                        int target = ((ScrollView) p).getScrollY() + (loc[1] - sloc[1]) - dp(64);
                         ((ScrollView) p).smoothScrollTo(0, Math.max(0, target));
                     }
-                }, 280);
+                }, 360);
             });
         }
         if (v instanceof ViewGroup) {
@@ -1853,11 +3333,23 @@ public class MainActivity extends Activity {
 
     private void closeLayer(final Layer layer) {
         if (layer.closing) return;
+        // 表单有未保存改动：遮罩/下滑/返回/取消都先确认，不直接丢弃填写成果
+        if (!layer.forceClose && layer.dirtyCheck != null
+                && layer.dirtyCheck.getAsBoolean()) {
+            layer.panel.animate().translationY(0).setDuration(200).setInterpolator(ENTER).start();
+            confirmDialog("放弃修改？", "填写的内容还没有保存，确定放弃吗？",
+                    "放弃", "继续编辑", () -> {
+                        layer.forceClose = true;
+                        closeLayer(layer);
+                    }, true);
+            return;
+        }
         layer.closing = true;
         openGuard.clear(); // 关层后立刻重开同一入口不被连点守卫误挡
         layers.remove(layer);
         closingLayers++;
         syncChromeVisibility();
+        syncUndoBarVisibility(); // 关闭动画中仍隐藏，finish 后未过期再恢复
         // 焦点：清掉本层字段；下层还是弹层且打开前有字段则恢复它（日期/图标/
         // 确认关掉回表单继续填）；回到一级停 root 收键盘，绝不串回搜索框。
         View curFocus = getCurrentFocus();
@@ -1877,10 +3369,19 @@ public class MainActivity extends Activity {
             } else {
                 restore.requestFocus();
             }
+        } else if (layers.isEmpty() && layer.returnFocusToSearch
+                && tab == TAB_SEARCH) {
+            // 详情关回搜索页：动画结束后恢复搜索框聚焦（期间新开弹层则放弃）
+            parkFocusOnRoot();
+            if (root != null) root.postDelayed(() -> {
+                if (layers.isEmpty() && closingLayers == 0 && tab == TAB_SEARCH) {
+                    focusGlobalSearchDelayed();
+                }
+            }, 280);
         } else {
             parkFocusOnRoot();
         }
-        animateScrim(layer, dark ? 150 : 110, 0, 200);
+        animateScrim(layer, dark ? 150 : 110, 0, layer.sheet ? 220 : 160);
         Runnable finish = () -> {
             if (layer.finished) return;
             layer.finished = true;
@@ -1890,15 +3391,16 @@ public class MainActivity extends Activity {
                 ((ViewGroup) layer.overlay.getParent()).removeView(layer.overlay);
             }
             syncChromeVisibility();
+            syncUndoBarVisibility(); // 弹层全关完：撤销条未过期则恢复显示
             if (layer.onClose != null) layer.onClose.run();
         };
         if (layer.sheet) {
             layer.panel.animate().translationY(layer.panel.getHeight() + dp(30))
-                    .setDuration(230).setInterpolator(new DecelerateInterpolator())
+                    .setDuration(220).setInterpolator(EXIT)
                     .withEndAction(finish).start();
         } else {
-            layer.panel.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f)
-                    .setDuration(180).withEndAction(finish).start();
+            layer.panel.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f)
+                    .setDuration(160).setInterpolator(EXIT).withEndAction(finish).start();
         }
         // 兜底：动画被打断/视图被摘时也保证收尾，遮罩不残留、底栏能恢复
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(finish, 340);
@@ -1920,52 +3422,91 @@ public class MainActivity extends Activity {
             if (l.onClose != null) closes.add(l.onClose);
         }
         syncChromeVisibility();
+        syncUndoBarVisibility();
         for (Runnable r : closes) r.run();
     }
 
-    /** 弹层骨架：把手（可下滑关）+ 标题 + 可滚动内容 + 固定底部按钮区。 */
-    private CappedLayout sheetSkeleton(String title, LinearLayout body, View footer, final Layer[] holder) {
+    private CappedLayout sheetSkeleton(String title, LinearLayout body, View footer,
+                                       final Layer[] holder) {
+        return sheetSkeleton(title, body, footer, holder, -1);
+    }
+
+    /** 弹层骨架：贴底白卡、顶部圆角 28，把手 + 标题行（吉祥物探头/关闭 ×）+ 滚动内容 + 底部按钮。 */
+    private CappedLayout sheetSkeleton(String title, LinearLayout body, View footer,
+                                       final Layer[] holder, int mascotPose) {
         CappedLayout panel = new CappedLayout();
-        panel.setBackground(glass(32, dark ? 235 : 242));
+        panel.minCapDp = 260; // 把手+标题+至少约 96dp 内容+底栏
+        panel.setBackground(sheetBg());
         panel.setElevation(dp(16));
-        roundOutline(panel, 32);
-        // 把手
+        panel.setClipToOutline(true);
+        panel.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                // 仅顶部圆角：底部延伸出界，底角保持直角贴边
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight() + dp(28), dp(28));
+            }
+        });
         FrameLayout handleArea = new FrameLayout(this);
         View handle = new View(this);
-        handle.setBackground(solid(dark ? 0x66FFFFFF : 0x33000000, 3));
-        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(42), dp(5));
+        handle.setBackground(solid(dark ? 0xFF3A3A3C : 0xFFDDDAD2, 3));
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(36), dp(5));
         hp.gravity = Gravity.CENTER;
         handleArea.addView(handle, hp);
-        handleArea.setPadding(0, dp(10), 0, dp(4));
+        handleArea.setPadding(0, dp(8), 0, 0);
+        handleArea.setMinimumHeight(dp(20));
         panel.addView(handleArea, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView titleV = tv(title, 20, textColor(), true);
-        titleV.setPadding(dp(22), dp(4), dp(22), dp(8));
-        titleV.setSingleLine(true);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.setPadding(dp(20), 0, dp(8), 0);
+        titleRow.setMinimumHeight(dp(52));
+        TextView titleV = tv(title, 17, textColor(), true);
+        titleV.setMaxLines(2);
         titleV.setEllipsize(TextUtils.TruncateAt.END);
-        panel.addView(titleV, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams tvp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tvp.weight = 1;
+        titleRow.addView(titleV, tvp);
+        if (mascotPose >= 0) {
+            titleRow.addView(new MascotView(this, mascotPose), lp(dp(46), dp(46)));
+        }
+        TextView closeBtn = tv("×", 18, dimColor(), true);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
+        closeBtn.setContentDescription("关闭");
+        applyPress(closeBtn);
+        closeBtn.setOnClickListener(v -> {
+            if (holder[0] != null) closeLayer(holder[0]);
+        });
+        titleRow.addView(closeBtn, lp(dp(44), dp(44)));
+        panel.addView(titleRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
-        body.setPadding(dp(22), dp(2), dp(22), dp(14));
+        body.setPadding(dp(20), dp(8), dp(20), dp(36));
         scroll.addView(body, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams scp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
         scp.weight = 1;
         panel.addView(scroll, scp);
         if (footer != null) {
-            footer.setPadding(dp(22), dp(8), dp(22), dp(18));
-            panel.addView(footer, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            // footer 内边距挂容器不挂按钮本身（单按钮时防背景贴边撑高）
+            LinearLayout footerWrap = new LinearLayout(this);
+            footerWrap.setOrientation(LinearLayout.VERTICAL);
+            footerWrap.setPadding(dp(20), dp(12), dp(20), dp(20));
+            footerWrap.addView(footer, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    footer instanceof TextView ? dp(48)
+                            : ViewGroup.LayoutParams.WRAP_CONTENT));
+            panel.addView(footerWrap, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        // 下滑关闭：只在把手+标题区拖动，避免和内容滚动打架
+        // 下滑关闭：只在把手+标题区拖动，避免和内容滚动打架（关闭钮点击不受影响）
         View.OnTouchListener drag = new View.OnTouchListener() {
             float startY, startTrans;
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 if (holder[0] == null || holder[0].closing) return false;
-                // 只有最顶层能被拖关
                 if (layers.isEmpty() || layers.get(layers.size() - 1) != holder[0]) return false;
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        panel.animate().cancel(); // 打断入场动画，跟手不打架
+                        panel.animate().cancel();
                         startY = e.getRawY();
                         startTrans = panel.getTranslationY();
                         return true;
@@ -1979,7 +3520,7 @@ public class MainActivity extends Activity {
                             closeLayer(holder[0]);
                         } else {
                             panel.animate().translationY(0).setDuration(200)
-                                    .setInterpolator(new DecelerateInterpolator()).start();
+                                    .setInterpolator(ENTER).start();
                         }
                         return true;
                 }
@@ -1987,28 +3528,49 @@ public class MainActivity extends Activity {
             }
         };
         handleArea.setOnTouchListener(drag);
-        titleV.setOnTouchListener(drag);
+        titleRow.setOnTouchListener(drag);
         return panel;
     }
 
+    /** 主按钮：黑底白字胶囊（深色白底黑字），高 48 字 15 粗，每弹层至多一个。 */
     private TextView primaryBtn(String text) {
-        TextView b = tv(text, 16, Color.WHITE, true);
+        TextView b = tv(text, 15, selText(), true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(ripple(solid(accent(), 24)));
-        b.setPadding(dp(26), dp(14), dp(26), dp(14));
+        b.setBackground(ripple(solid(selBg(), 999)));
+        b.setPadding(dp(24), 0, dp(24), 0);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
         b.setSingleLine(true);
-        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setAutoSizeTextTypeUniformWithConfiguration(12, 15, 1,
+                TypedValue.COMPLEX_UNIT_SP);
         applyPress(b);
         return b;
     }
 
-    private TextView glassBtn(String text, int color) {
-        TextView b = tv(text, 16, color, true);
+    /** 次按钮：fill 底胶囊，危险动作 danger 字。 */
+    private TextView secondaryBtn(String text, int color) {
+        TextView b = tv(text, 15, color, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(ripple(glass(24, dark ? 120 : 170)));
-        b.setPadding(dp(22), dp(14), dp(22), dp(14));
+        b.setBackground(ripple(fillBg(999)));
+        b.setPadding(dp(24), 0, dp(24), 0);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
         b.setSingleLine(true);
-        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setAutoSizeTextTypeUniformWithConfiguration(12, 15, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        applyPress(b);
+        return b;
+    }
+
+    /** 文字按钮：无底，热区 ≥44。 */
+    private TextView textBtn(String text, int color) {
+        TextView b = tv(text, 13, color, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(ripple(solid(Color.TRANSPARENT, 999)));
+        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setMinHeight(dp(44));
+        b.setMinimumHeight(dp(44));
+        b.setSingleLine(true);
         applyPress(b);
         return b;
     }
@@ -2016,10 +3578,10 @@ public class MainActivity extends Activity {
     private LinearLayout footerPair(TextView left, TextView right) {
         LinearLayout f = new LinearLayout(this);
         f.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams lp1 = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams lp1 = lp(0, dp(48));
         lp1.weight = 1;
         f.addView(left, lp1);
-        LinearLayout.LayoutParams lp2 = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams lp2 = lp(0, dp(48));
         lp2.weight = 1;
         lp2.leftMargin = dp(12);
         f.addView(right, lp2);
@@ -2040,41 +3602,68 @@ public class MainActivity extends Activity {
         e.setTextSize(16);
         e.setTextColor(textColor());
         e.setHintTextColor(dimColor());
-        e.setBackground(glass(18, dark ? 110 : 165));
-        e.setPadding(dp(16), dp(13), dp(16), dp(13));
+        e.setBackground(inputBg(16));
+        e.setPadding(dp(16), dp(12), dp(16), dp(12));
+        e.setMinHeight(dp(52));
+        e.setMinimumHeight(dp(52));
+        e.setFontFeatureSettings("tnum");
         e.setInputType(inputType);
         return e;
     }
 
-    private TextView fieldLabel(String text) { return fieldLabel(text, 0); }
+    /** 日期选择行：输入框样式，右 ▾。 */
+    private TextView dateFieldBtn(String text) {
+        TextView b = tv(text, 16, textColor(), false);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setBackground(ripple(fillBg(16)));
+        b.setPadding(dp(16), 0, dp(16), 0);
+        b.setMinHeight(dp(52));
+        b.setMinimumHeight(dp(52));
+        b.setSingleLine(true);
+        b.setAutoSizeTextTypeUniformWithConfiguration(12, 16, 1,
+                TypedValue.COMPLEX_UNIT_SP);
+        applyPress(b);
+        return b;
+    }
 
-    private TextView fieldLabel(String text, int iconRes) {
-        TextView t = tv(text, 13, dimColor(), true);
-        t.setPadding(dp(4), dp(16), dp(4), dp(7));
-        if (iconRes != 0) {
-            Drawable d = getDrawable(iconRes).mutate();
-            d.setTint(dimColor());
-            d.setBounds(0, 0, dp(15), dp(15));
-            t.setCompoundDrawables(d, null, null, null);
-            t.setCompoundDrawablePadding(dp(5));
-            t.setGravity(Gravity.CENTER_VERTICAL);
-        }
+    /** 表单组标题：11sp 字距拉开的灰色小标签。 */
+    private TextView groupLabel(String text, boolean first) {
+        TextView t = tv(text, 11, dimColor(), true);
+        t.setLetterSpacing(0.12f);
+        t.setPadding(0, dp(first ? 8 : 24), 0, dp(4));
         return t;
     }
 
+    private TextView fieldLabel(String text) {
+        TextView t = tv(text, 13, dimColor(), true);
+        t.setPadding(0, dp(12), 0, dp(8));
+        return t;
+    }
+
+    /** 详情行：标签 L3 dim 宽 88，值 L2 ink 可选中，行高 min 52。 */
     private View detailRow(String label, String value) {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(dp(2), dp(11), dp(2), dp(11));
-        TextView l = tv(label, 15, dimColor(), false);
-        r.addView(l, lp(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT));
+        r.setPadding(0, dp(12), 0, dp(12));
+        r.setMinimumHeight(dp(52));
+        TextView l = tv(label, 13, dimColor(), false);
+        r.addView(l, lp(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView v = tv(value, 16, textColor(), false);
         v.setTextIsSelectable(true);
+        v.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
         LinearLayout.LayoutParams vp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         vp.weight = 1;
         r.addView(v, vp);
         return r;
+    }
+
+    /** 往详情 body 加一行，自动在上方补发丝线（不重复）。 */
+    private void addDetailRow(LinearLayout body, String label, String value) {
+        int n = body.getChildCount();
+        if (n == 0 || !"hairline".equals(body.getChildAt(n - 1).getTag())) {
+            body.addView(hairline(0));
+        }
+        body.addView(detailRow(label, value));
     }
 
     /** 复制到剪贴板并标记敏感（Android 13+ 系统预览不显示内容），60 秒后自动清。 */
@@ -2114,54 +3703,137 @@ public class MainActivity extends Activity {
     }
 
     // ---------- 物品详情 / 表单（二级） ----------
-    private void openItemDetail(final Store.Item it) {
-        if (guarded("itemDetail" + it.id)) return;
-        long today = todayEpochDay();
-        long held = it.heldDays(today);
-        double daily = it.daily(today);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        if (!it.photo.isEmpty() && store.photoFile(it.photo).exists()) {
-            ImageView iv = new ImageView(this);
-            iv.setBackground(solid(dark ? 0xFF2C2C34 : 0xFFE8E8EE, 24));
-            loadPhotoAsync(iv, it.photo, 900);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setClipToOutline(true);
-            iv.setOutlineProvider(new ViewOutlineProvider() {
-                @Override
-                public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(24));
-                }
-            });
-            body.addView(iv, lpM(ViewGroup.LayoutParams.MATCH_PARENT, dp(210), 0, 2, 0, 14));
-        }
-        LinearLayout hi = new LinearLayout(this);
-        hi.setOrientation(LinearLayout.HORIZONTAL);
-        hi.setBackground(glass(22, dark ? 120 : 175));
-        hi.setPadding(dp(16), dp(14), dp(16), dp(14));
-        hi.addView(statCell(Logic.formatDaily(daily) + "/天",
-                it.retired ? "退役时平均每日价值" : "平均每日价值"), weighted());
-        hi.addView(statCell(Logic.formatMoney(it.value), "总价值"), weighted());
-        hi.addView(statCell(held + " 天", it.retired ? "共持有" : "已持有"), weighted());
-        body.addView(hi, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        body.addView(detailRow("购买时间", Logic.dateLabel(it.year, it.month, it.day)));
-        body.addView(detailRow("状态", it.retired
-                ? "已退役" + (it.retireReason.isEmpty() ? "" : "（" + it.retireReason + "）")
-                : "在用"));
-        if (it.retired) {
-            body.addView(detailRow("退役时间",
-                    Logic.dateLabel(it.retireYear, it.retireMonth, it.retireDay)));
-        }
-        if (!it.category.isEmpty()) body.addView(detailRow("分类", it.category));
-        if (!it.note.isEmpty()) body.addView(detailRow("备注", it.note));
+    // ---------- 删除撤销 ----------
+    private Runnable pendingUndoExpire;
+    private int undoSeq;
+    private int undoSeqCounter;
+    private View undoBarView;
+    private final java.util.Map<String, Integer> undoProtectedPhotos =
+            new HashMap<>();
 
-        TextView delBtn = glassBtn("删除", danger());
-        TextView editBtn = primaryBtn("编辑");
-        final Layer[] holder = new Layer[1];
-        CappedLayout panel = sheetSkeleton(it.name, body, footerPair(delBtn, editBtn), holder);
-        holder[0] = pushLayer(panel, true, null);
-        editBtn.setOnClickListener(v -> openItemForm(it));
-        delBtn.setOnClickListener(v -> confirmDelete("删除物品",
+    /** 撤销条避让弹层：有弹层/关闭动画中临时隐藏（计时不停），全关完未过期恢复。 */
+    private void syncUndoBarVisibility() {
+        if (undoBarView == null || undoSeq <= 0) return;
+        boolean show = layers.isEmpty() && closingLayers == 0;
+        undoBarView.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+        if (undoBarView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams ubp =
+                    (FrameLayout.LayoutParams) undoBarView.getLayoutParams();
+            ubp.bottomMargin = insetBottomNav + dp(92); // 底栏上方 + 8dp 间隙
+            undoBarView.setLayoutParams(ubp);
+        }
+    }
+
+    /** 物品是否被物品页当前搜索/状态/分类筛选藏住（按目标 tab 状态判断，
+     *  与当前所在 tab 无关；当前就在物品页时以输入框实时值为准）。 */
+    private boolean itemHiddenByTargetFilter(Store.Item it) {
+        String q = (tab == TAB_ITEMS ? searchText : safeStr(searchByTab[TAB_ITEMS]))
+                .toLowerCase(Locale.ROOT);
+        if (statusMode == 1 && it.retired) return true;
+        if (statusMode == 2 && !it.retired) return true;
+        if (!Logic.categoryFilterMatches(categoryFilter, it.category)) return true;
+        return !q.isEmpty()
+                && !it.name.toLowerCase(Locale.ROOT).contains(q)
+                && !it.category.toLowerCase(Locale.ROOT).contains(q)
+                && !it.note.toLowerCase(Locale.ROOT).contains(q)
+                && !safeStr(it.retireReason).toLowerCase(Locale.ROOT).contains(q);
+    }
+
+    /** 账号是否被账号页当前搜索/方式筛选藏住（同上，按目标 tab 状态判断）。 */
+    private boolean accountHiddenByTargetFilter(Store.Account ac) {
+        String q = (tab == TAB_ACCOUNT ? searchText : safeStr(searchByTab[TAB_ACCOUNT]))
+                .toLowerCase(Locale.ROOT);
+        if (filterMode > 0 && !ac.hasMethod(filterMode - 1)) return true;
+        return !Logic.accountMatches(ac.appName, ac.identifierLists,
+                ac.note, ac.website, q);
+    }
+
+    /** 删除后 5 秒撤销条：点撤销恢复；超时/被下一条顶掉时执行收尾（如真删照片）。 */
+    private void showUndoToast(String msg, final Runnable onUndo,
+                               final Runnable onExpire) {
+        if (pendingUndoExpire != null) {
+            Runnable prev = pendingUndoExpire;
+            pendingUndoExpire = null;
+            prev.run();
+        }
+        if (undoBarView != null && undoBarView.getParent() != null) {
+            ((ViewGroup) undoBarView.getParent()).removeView(undoBarView);
+        }
+        final int seq = ++undoSeqCounter;
+        undoSeq = seq;
+        pendingUndoExpire = onExpire;
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(solid(dark ? 0xFF3A3A3C : 0xFF141310, 999));
+        bar.setPadding(dp(16), dp(4), dp(4), dp(4));
+        bar.setMinimumHeight(dp(52));
+        bar.setElevation(dp(12));
+        bar.setTranslationZ(dp(24) + (layerSeq + 60) * dp(2));
+        TextView t = tv(msg, 13, Color.WHITE, true);
+        LinearLayout.LayoutParams tp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.weight = 1;
+        bar.addView(t, tp);
+        TextView undoBtn = tv("撤销", 13, 0xFFFFB37A, true); // 深色条上用浅橙保对比度
+        undoBtn.setGravity(Gravity.CENTER);
+        undoBtn.setMinHeight(dp(44));
+        undoBtn.setMinWidth(dp(64));
+        undoBtn.setPadding(dp(12), 0, dp(12), 0);
+        undoBtn.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
+        undoBtn.setContentDescription("撤销删除");
+        applyPress(undoBtn);
+        bar.addView(undoBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        bp.bottomMargin = insetBottomNav + dp(92); // 底栏上方 + 8dp 间隙，不压标题/备份
+        bp.leftMargin = dp(20); bp.rightMargin = dp(20);
+        undoBarView = bar;
+        root.addView(bar, bp);
+        syncUndoBarVisibility(); // 开着弹层时先隐藏，关完未过期恢复
+        bar.setAlpha(0f);
+        bar.setTranslationY(dp(12));
+        bar.animate().alpha(1f).translationY(0).setDuration(200)
+                .setInterpolator(ENTER).start();
+        undoBtn.setOnClickListener(v -> {
+            if (seq != undoSeq) return;
+            for (Layer l : layers) {
+                if (l.locked) { toast("导入进行中，稍后再撤销"); return; }
+            }
+            pendingUndoExpire = null;
+            undoSeq = -1;
+            if (bar.getParent() != null) ((ViewGroup) bar.getParent()).removeView(bar);
+            if (undoBarView == bar) undoBarView = null;
+            if (onUndo != null) onUndo.run();
+        });
+        bar.postDelayed(() -> {
+            if (seq != undoSeq) return;
+            undoSeq = -1;
+            Runnable expire = pendingUndoExpire;
+            pendingUndoExpire = null;
+            bar.animate().alpha(0f).translationY(dp(8)).setDuration(180)
+                    .setInterpolator(EXIT)
+                    .withEndAction(() -> {
+                        if (bar.getParent() != null) {
+                            ((ViewGroup) bar.getParent()).removeView(bar);
+                        }
+                        if (undoBarView == bar) undoBarView = null;
+                    }).start();
+            if (expire != null) expire.run();
+        }, 5000);
+    }
+
+    private void unprotectPhoto(String photo) {
+        if (photo == null || photo.isEmpty()) return;
+        Integer n = undoProtectedPhotos.get(photo);
+        if (n == null) return;
+        if (n <= 1) undoProtectedPhotos.remove(photo);
+        else undoProtectedPhotos.put(photo, n - 1);
+    }
+
+    /** 删除物品（确认→收起动画→落盘→5 秒可撤销，照片撤销窗口过后才真删）。 */
+    private void deleteItemFlow(final Store.Item it) {
+        confirmDelete("删除物品",
                 "确定删除「" + it.name + "」？照片也会一起删掉。", () -> {
                     closeAllLayers();
                     deleteCardCollapse(it.id, () -> {
@@ -2172,11 +3844,228 @@ public class MainActivity extends Activity {
                             refreshAll(false);
                             return;
                         }
-                        deletePhotoIfUnreferenced(it.photo);
                         refreshAll(false);
-                        toast("已删除");
+                        if (!it.photo.isEmpty()) {
+                            undoProtectedPhotos.put(it.photo,
+                                    undoProtectedPhotos.containsKey(it.photo)
+                                            ? undoProtectedPhotos.get(it.photo) + 1 : 1);
+                        }
+                        showUndoToast("已删除「" + it.name + "」", () -> {
+                            unprotectPhoto(it.photo);
+                            store.items.add(Math.min(Math.max(0, idx),
+                                    store.items.size()), it);
+                            if (!persistOrWarn()) {
+                                store.items.remove(it);
+                                deletePhotoIfUnreferenced(it.photo);
+                                refreshAll(false);
+                                return;
+                            }
+                            // 跨 tab 不设高亮，免得切回列表页时旧高亮突然脉冲
+                            if (tab == TAB_ITEMS) highlightId = it.id;
+                            boolean hidden = itemHiddenByTargetFilter(it);
+                            if (hidden) {
+                                clearListSearch(TAB_ITEMS);
+                                statusMode = 0; categoryFilter = "";
+                            }
+                            refreshAll(false);
+                            toast(hidden ? "已恢复（已清除搜索/筛选以便显示）"
+                                    : "已恢复");
+                        }, () -> {
+                            unprotectPhoto(it.photo);
+                            // 另一条待撤销删除还护着同一张照片时不删
+                            if (!undoProtectedPhotos.containsKey(it.photo)) {
+                                deletePhotoIfUnreferenced(it.photo);
+                            }
+                        });
                     });
-                }));
+                });
+    }
+
+    /** 删除账号（确认→收起动画→落盘→5 秒可撤销）。 */
+    private void deleteAccountFlow(final Store.Account ac) {
+        confirmDelete("删除账号",
+                "确定删除「" + ac.appName + "」的记录？", () -> {
+                    closeAllLayers();
+                    deleteCardCollapse(ac.id, () -> {
+                        int idx = store.accounts.indexOf(ac);
+                        store.accounts.remove(ac);
+                        if (!persistOrWarn()) {
+                            store.accounts.add(Math.max(0, idx), ac);
+                            refreshAll(false);
+                            return;
+                        }
+                        refreshAll(false);
+                        showUndoToast("已删除「" + ac.appName + "」", () -> {
+                            store.accounts.add(Math.min(Math.max(0, idx),
+                                    store.accounts.size()), ac);
+                            if (!persistOrWarn()) {
+                                store.accounts.remove(ac);
+                                refreshAll(false);
+                                return;
+                            }
+                            if (tab == TAB_ACCOUNT) highlightId = ac.id;
+                            boolean hidden = accountHiddenByTargetFilter(ac);
+                            if (hidden) {
+                                clearListSearch(TAB_ACCOUNT);
+                                filterMode = 0;
+                            }
+                            refreshAll(false);
+                            toast(hidden ? "已恢复（已清除搜索/筛选以便显示）"
+                                    : "已恢复");
+                        }, null);
+                    });
+                });
+    }
+
+    /** 物品卡片长按菜单：编辑 / 退役或恢复在用 / 删除。 */
+    private void openItemMenu(final Store.Item it) {
+        if (guarded("itemMenu" + it.id)) return;
+        String[] options = {"编辑", it.retired ? "恢复在用" : "退役…", "删除"};
+        showChoiceMenu(it.name, options, -1, idx -> {
+            if (idx == 0) openItemForm(it);
+            else if (idx == 1) {
+                if (it.retired) {
+                    boolean oRetired = it.retired;
+                    int oRY = it.retireYear, oRM = it.retireMonth, oRD = it.retireDay;
+                    String oReason = it.retireReason;
+                    double oResale = it.resaleValue;
+                    it.retired = false;
+                    it.retireYear = 0; it.retireMonth = 0; it.retireDay = 0;
+                    it.retireReason = ""; // 转手价保留，再退役时还在
+                    if (!persistOrWarn()) {
+                        it.retired = oRetired;
+                        it.retireYear = oRY; it.retireMonth = oRM; it.retireDay = oRD;
+                        it.retireReason = oReason; it.resaleValue = oResale;
+                        refreshAll(false);
+                        return;
+                    }
+                    refreshAll(false);
+                    toast("已恢复在用");
+                } else {
+                    openItemForm(it, true);
+                }
+            } else {
+                deleteItemFlow(it);
+            }
+        });
+    }
+
+    /** 账号卡片长按菜单：置顶切换 / 复制首个标识 / 编辑 / 删除。 */
+    private void openAccountMenu(final Store.Account ac) {
+        if (guarded("accountMenu" + ac.id)) return;
+        String[] options = {ac.pinned ? "取消置顶" : "置顶", "复制首个标识",
+                "编辑", "删除"};
+        showChoiceMenu(ac.appName, options, -1, idx -> {
+            if (idx == 0) togglePin(ac);
+            else if (idx == 1) {
+                for (int i = 0; i < 4; i++) {
+                    String first = ac.firstIdentifier(i);
+                    if (!first.isEmpty()) {
+                        copyText(Logic.METHOD_NAMES[i] + "账号", first);
+                        return;
+                    }
+                }
+                toast("没有可复制的标识");
+            } else if (idx == 2) openAccountForm(ac);
+            else deleteAccountFlow(ac);
+        });
+    }
+
+    private void togglePin(final Store.Account ac) {
+        ac.pinned = !ac.pinned;
+        if (!persistOrWarn()) {
+            ac.pinned = !ac.pinned;
+            refreshAll(false);
+            return;
+        }
+        refreshAll(false);
+        toast(ac.pinned ? "已置顶" : "已取消置顶");
+    }
+
+    private void openItemDetail(final Store.Item it) {
+        if (guarded("itemDetail" + it.id)) return;
+        long today = todayEpochDay();
+        long held = it.heldDays(today);
+        double daily = it.daily(today);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        if (!it.photo.isEmpty() && store.photoFile(it.photo).exists()) {
+            ImageView iv = new ImageView(this);
+            iv.setBackground(solid(fillColor(), 16));
+            loadPhotoAsync(iv, it.photo, 900);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setClipToOutline(true);
+            iv.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(16));
+                }
+            });
+            body.addView(iv, lpM(ViewGroup.LayoutParams.MATCH_PARENT, dp(240), 0, 0, 0, 16));
+        }
+        // 日均升为主数，总价值/持有天数并入副行（取消三格统计卡）
+        TextView hero = tv(daily < 0 ? "净赚 " + Logic.formatMoney(-daily * held)
+                : Logic.formatDaily(daily) + "/天", 28, textColor(), true);
+        hero.setSingleLine(true);
+        fitBigText(hero, hero.getText().toString(), 28);
+        body.addView(hero, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        String heroLabel = daily < 0 ? "转手净赚"
+                : it.retired ? "退役时平均每日价值" : "平均每日价值";
+        TextView heroSub = tv(heroLabel + " · 总价值 " + Logic.formatMoney(it.value)
+                + " · " + (it.retired ? "共持有 " : "已持有 ") + held + " 天",
+                13, dimColor(), false);
+        body.addView(heroSub, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 4, 0, 8));
+        addDetailRow(body, "名称", it.name);
+        addDetailRow(body, "购买时间", Logic.dateLabel(it.year, it.month, it.day));
+        addDetailRow(body, "状态", it.retired
+                ? "已退役" + (it.retireReason.isEmpty() ? "" : "（" + it.retireReason + "）")
+                : "在用");
+        if (it.retired) {
+            addDetailRow(body, "退役时间",
+                    Logic.dateLabel(it.retireYear, it.retireMonth, it.retireDay));
+        }
+        addDetailRow(body, "分类", Logic.isUncategorized(it.category)
+                ? "未分类（点编辑补上）" : it.category);
+        if (it.retired && it.resaleValue > 0) {
+            addDetailRow(body, "转手价", Logic.formatMoney(it.resaleValue)
+                    + "（日均按净成本 " + Logic.formatMoney(it.value - it.resaleValue)
+                    + " 计算）");
+        }
+        if (it.hasWarranty()) {
+            long left = Logic.warrantyDaysLeft(it.warrantyEpochDay(), today);
+            addDetailRow(body, "保修到期",
+                    Logic.dateLabel(it.warrantyYear, it.warrantyMonth, it.warrantyDay)
+                            + (left > 0 ? "（还剩 " + left + " 天）"
+                            : left == 0 ? "（今天到期）"
+                            : "（已过期 " + (-left) + " 天）"));
+        }
+        if (!it.retired) {
+            double target = Logic.nextDailyTarget(daily);
+            if (target > 0) {
+                long leftDays = Logic.daysToDailyTarget(it.value, held, target);
+                int[] reach = Logic.ymdFromEpochDay(today + leftDays);
+                addDetailRow(body, "日均里程碑",
+                        "再持有 " + leftDays + " 天"
+                                + (reach[0] <= 2100 ? "（" + Logic.dateLabel(
+                                        reach[0], reach[1], reach[2]) + "）" : "")
+                                + "日均降到 " + Logic.formatDaily(target) + "/天");
+            } else {
+                addDetailRow(body, "日均里程碑", "已摊到 ¥0.50/天以内");
+            }
+        }
+        if (!it.note.isEmpty()) addDetailRow(body, "备注", it.note);
+
+        TextView delBtn = secondaryBtn("删除", danger());
+        TextView editBtn = primaryBtn("编辑");
+        final Layer[] holder = new Layer[1];
+        CappedLayout panel = sheetSkeleton(it.name, body, footerPair(delBtn, editBtn), holder,
+                MascotView.PEEK);
+        holder[0] = pushLayer(panel, true, null);
+        holder[0].returnFocusToSearch = true;
+        editBtn.setOnClickListener(v -> openItemForm(it));
+        delBtn.setOnClickListener(v -> deleteItemFlow(it));
     }
 
     // 表单照片状态（一次只开一个物品表单）
@@ -2184,6 +4073,7 @@ public class MainActivity extends Activity {
     private String formPendingPhoto = "";
     private ImageView formPhotoPreview;
     private TextView formPhotoBtn;
+    private TextView formRemovePhotoBtn;
     private boolean formSaved;
     private int formSession;
     private int formPickSeq;
@@ -2191,6 +4081,10 @@ public class MainActivity extends Activity {
     private boolean formPickInProgress;
 
     private void openItemForm(final Store.Item editing) {
+        openItemForm(editing, false);
+    }
+
+    private void openItemForm(final Store.Item editing, boolean presetRetired) {
         if (guarded("itemForm" + (editing == null ? "new" : editing.id))) return;
         final boolean isNew = editing == null;
         final Store.Item draft = isNew ? new Store.Item() : editing;
@@ -2207,30 +4101,37 @@ public class MainActivity extends Activity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
 
-        // 照片区
+        // 照片行：64 缩略图 + 文字按钮，首字段进首屏
+        LinearLayout photoRow = new LinearLayout(this);
+        photoRow.setOrientation(LinearLayout.HORIZONTAL);
+        photoRow.setGravity(Gravity.CENTER_VERTICAL);
         formPhotoPreview = new ImageView(this);
         formPhotoPreview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         formPhotoPreview.setClipToOutline(true);
         formPhotoPreview.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(22));
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
             }
         });
-        body.addView(formPhotoPreview, lpM(ViewGroup.LayoutParams.MATCH_PARENT, dp(170), 0, 2, 0, 10));
+        formPhotoPreview.setContentDescription("物品照片，点此选择");
+        photoRow.addView(formPhotoPreview, lp(dp(64), dp(64)));
         LinearLayout photoBtns = new LinearLayout(this);
         photoBtns.setOrientation(LinearLayout.HORIZONTAL);
-        formPhotoBtn = glassBtn("选照片", accentText());
-        TextView removePhotoBtn = glassBtn("删除照片", danger());
-        photoBtns.addView(formPhotoBtn, weighted());
-        LinearLayout.LayoutParams rp = weighted();
-        rp.leftMargin = dp(12);
-        photoBtns.addView(removePhotoBtn, rp);
-        body.addView(photoBtns, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        photoBtns.setGravity(Gravity.CENTER_VERTICAL);
+        formPhotoBtn = textBtn("选照片", textColor());
+        photoBtns.addView(formPhotoBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        formRemovePhotoBtn = textBtn("删除照片", danger());
+        photoBtns.addView(formRemovePhotoBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        LinearLayout.LayoutParams pbp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbp.weight = 1;
+        pbp.leftMargin = dp(8);
+        photoRow.addView(photoBtns, pbp);
+        // 照片行挪到日期之后加入（见下方）：名称框自动聚焦滚动时不再把照片行切成一条
         updateFormPhotoPreview(draft.name);
         formPhotoBtn.setOnClickListener(v -> pickPhoto());
         formPhotoPreview.setOnClickListener(v -> pickPhoto());
-        removePhotoBtn.setOnClickListener(v -> {
+        formRemovePhotoBtn.setOnClickListener(v -> {
             formPendingPhoto = "";
             updateFormPhotoPreview(draft.name);
         });
@@ -2255,20 +4156,168 @@ public class MainActivity extends Activity {
         if (!isNew) valueIn.setText(trimNumber(draft.value));
         body.addView(valueIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        body.addView(fieldLabel("购买日期 *", R.drawable.ic_field_calendar));
-        final TextView dateBtn = glassBtn(Logic.dateLabel(ymd[0], ymd[1], ymd[2]) + "  ▾", textColor());
-        dateBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        body.addView(dateBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(fieldLabel("购买日期 *"));
+        final TextView dateBtn = dateFieldBtn(Logic.dateLabel(ymd[0], ymd[1], ymd[2]) + "  ▾");
+        body.addView(dateBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         dateBtn.setOnClickListener(v -> openDatePicker("购买日期", ymd, () ->
                 dateBtn.setText(Logic.dateLabel(ymd[0], ymd[1], ymd[2]) + "  ▾")));
+        body.addView(fieldLabel("照片（可选）"));
+        body.addView(photoRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        body.addView(fieldLabel("分类（可选）", R.drawable.ic_field_tag));
-        final EditText catIn = input("比如：数码、家居、交通", InputType.TYPE_CLASS_TEXT, 30);
+        body.addView(groupLabel("分类与保修", false));
+        body.addView(fieldLabel("分类（可选）"));
+        final EditText catIn = input("点下方分类或自己填", InputType.TYPE_CLASS_TEXT, 30);
         catIn.setSingleLine(true);
         if (!isNew) catIn.setText(draft.category);
         body.addView(catIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 按名称建议分类：关键词库命中且分类未填时出现，点选才填，不静默改数据
+        final LinearLayout suggestRow = new LinearLayout(this);
+        suggestRow.setOrientation(LinearLayout.HORIZONTAL);
+        suggestRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView suggestLabel = tv("按名称建议", 13, dimColor(), false);
+        suggestRow.addView(suggestLabel, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        final TextView suggestChip = tv("", 13, textColor(), true);
+        suggestChip.setGravity(Gravity.CENTER);
+        suggestChip.setSingleLine(true);
+        suggestChip.setEllipsize(TextUtils.TruncateAt.END);
+        suggestChip.setPadding(dp(14), 0, dp(14), 0);
+        suggestChip.setBackground(ripple(fillBg(999)));
+        applyPress(suggestChip);
+        FrameLayout suggestWrap = new FrameLayout(this);
+        suggestWrap.addView(suggestChip, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36), Gravity.CENTER_VERTICAL));
+        suggestWrap.setOnClickListener(v -> suggestChip.performClick());
+        LinearLayout.LayoutParams swp = lp(0, dp(44));
+        swp.weight = 1;
+        swp.leftMargin = dp(8);
+        suggestRow.addView(suggestWrap, swp);
+        suggestRow.setVisibility(View.GONE);
+        body.addView(suggestRow, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        final String[] suggestedCat = {""};
+        final Runnable updateSuggest = () -> {
+            String cur = catIn.getText().toString().trim();
+            String sug = Logic.isUncategorized(cur)
+                    ? Logic.suggestCategory(nameIn.getText().toString()) : "";
+            suggestedCat[0] = sug;
+            if (sug.isEmpty()) {
+                suggestRow.setVisibility(View.GONE);
+            } else {
+                suggestChip.setText(sug);
+                suggestChip.setContentDescription("采用建议分类：" + sug);
+                suggestRow.setVisibility(View.VISIBLE);
+            }
+        };
+        suggestChip.setOnClickListener(v -> {
+            if (suggestedCat[0].isEmpty()) return;
+            catIn.setText(suggestedCat[0]);
+            catIn.setSelection(suggestedCat[0].length());
+        });
+        TextWatcher suggestWatcher = new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) { updateSuggest.run(); }
+        };
+        nameIn.addTextChangedListener(suggestWatcher);
+        catIn.addTextChangedListener(suggestWatcher);
+        updateSuggest.run();
+        // 分类一键填：已有自定义优先 + 常用分类体系补齐，写法统一不碎片化
+        java.util.List<String> existingCats = new ArrayList<>();
+        for (Store.Item x : store.items) existingCats.add(x.category);
+        java.util.List<String> catOptions = Logic.categoryOptions(existingCats);
+        if (!catOptions.isEmpty()) {
+            HorizontalScrollView catScroll = new HorizontalScrollView(this);
+            catScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout catRow = new LinearLayout(this);
+            catRow.setOrientation(LinearLayout.HORIZONTAL);
+            final TextView[] catChips = new TextView[catOptions.size()];
+            final Runnable styleCatChips = () -> {
+                String cur = catIn.getText().toString().trim();
+                for (int i = 0; i < catOptions.size(); i++) {
+                    boolean sel = catOptions.get(i).equals(cur);
+                    catChips[i].setTextColor(sel ? selText() : dimColor());
+                    catChips[i].setBackground(ripple(sel
+                            ? solid(selBg(), 999) : fillBg(999)));
+                }
+            };
+            for (int ci = 0; ci < catOptions.size(); ci++) {
+                final String c = catOptions.get(ci);
+                TextView chip = tv(c, 13, dimColor(), true);
+                chip.setGravity(Gravity.CENTER);
+                chip.setSingleLine(true);
+                chip.setPadding(dp(14), 0, dp(14), 0);
+                applyPress(chip);
+                chip.setOnClickListener(v -> {
+                    catIn.setText(c);
+                    catIn.setSelection(c.length());
+                    styleCatChips.run();
+                });
+                catChips[ci] = chip;
+                FrameLayout chipWrap = new FrameLayout(this);
+                chipWrap.addView(chip, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36),
+                        Gravity.CENTER_VERTICAL));
+                chipWrap.setOnClickListener(v -> chip.performClick());
+                LinearLayout.LayoutParams ccp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+                if (catRow.getChildCount() > 0) ccp.leftMargin = dp(8);
+                catRow.addView(chipWrap, ccp);
+            }
+            styleCatChips.run();
+            catIn.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                public void afterTextChanged(Editable s) { styleCatChips.run(); }
+            });
+            catScroll.addView(catRow, new HorizontalScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams csp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            csp.topMargin = dp(8);
+            body.addView(catScroll, csp);
+        }
+        // 保修到期（可选）：详情显示剩余天数，概览提示 30 天内到期
+        body.addView(fieldLabel("保修到期（可选）"));
+        final int[] wymd = (!isNew && draft.hasWarranty())
+                ? new int[]{draft.warrantyYear, draft.warrantyMonth, draft.warrantyDay}
+                : new int[]{0, 0, 0};
+        LinearLayout warrantyRow = new LinearLayout(this);
+        warrantyRow.setOrientation(LinearLayout.HORIZONTAL);
+        warrantyRow.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView warrantyBtn = dateFieldBtn(wymd[0] == 0 ? "未设置，点此选择"
+                : Logic.dateLabel(wymd[0], wymd[1], wymd[2]) + "  ▾");
+        LinearLayout.LayoutParams wbp = lp(0, dp(52));
+        wbp.weight = 1;
+        warrantyRow.addView(warrantyBtn, wbp);
+        final TextView warrantyClear = textBtn("清除", dimColor());
+        LinearLayout.LayoutParams wcp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        wcp.leftMargin = dp(4);
+        warrantyClear.setVisibility(wymd[0] == 0 ? View.GONE : View.VISIBLE);
+        warrantyRow.addView(warrantyClear, wcp);
+        body.addView(warrantyRow, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        warrantyBtn.setOnClickListener(v -> {
+            // 临时数组承接选择：取消时不把默认今天误存成保修到期
+            final int[] tmp = wymd[0] == 0
+                    ? new int[]{Calendar.getInstance().get(Calendar.YEAR),
+                            Calendar.getInstance().get(Calendar.MONTH) + 1,
+                            Calendar.getInstance().get(Calendar.DAY_OF_MONTH)}
+                    : new int[]{wymd[0], wymd[1], wymd[2]};
+            openDatePicker("保修到期", tmp, () -> {
+                wymd[0] = tmp[0]; wymd[1] = tmp[1]; wymd[2] = tmp[2];
+                warrantyBtn.setText(Logic.dateLabel(wymd[0], wymd[1], wymd[2]) + "  ▾");
+                warrantyClear.setVisibility(View.VISIBLE);
+            }, true);
+        });
+        warrantyClear.setOnClickListener(v -> {
+            wymd[0] = 0; wymd[1] = 0; wymd[2] = 0;
+            warrantyBtn.setText("未设置，点此选择");
+            warrantyClear.setVisibility(View.GONE);
+        });
 
-        body.addView(fieldLabel("备注（可选）", R.drawable.ic_field_note));
+        body.addView(groupLabel("备注", false));
+        body.addView(fieldLabel("备注（可选）"));
         final EditText noteIn = input("购买渠道、保修期等", InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE, 500);
         noteIn.setMinLines(2);
@@ -2276,9 +4325,10 @@ public class MainActivity extends Activity {
         body.addView(noteIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 状态：在用 / 已退役（退役后日均冻结在退役日，不再继续摊薄）
-        body.addView(fieldLabel("状态"));
-        final boolean[] retiredSel = {!isNew && draft.retired};
-        final String[] reasonSel = {draft.retireReason == null ? "" : draft.retireReason};
+        body.addView(groupLabel("状态", false));
+        final boolean[] retiredSel = {presetRetired || (!isNew && draft.retired)};
+        final String[] reasonSel = {draft.retireReason == null || draft.retireReason.isEmpty()
+                ? (presetRetired ? "其他" : "") : draft.retireReason};
         Calendar rnow = Calendar.getInstance();
         final int[] rymd = (!isNew && draft.retired)
                 ? new int[]{draft.retireYear, draft.retireMonth, draft.retireDay}
@@ -2286,16 +4336,18 @@ public class MainActivity extends Activity {
                         rnow.get(Calendar.DAY_OF_MONTH)};
         LinearLayout statusChips = new LinearLayout(this);
         statusChips.setOrientation(LinearLayout.HORIZONTAL);
+        statusChips.setBackground(fillBg(999));
+        statusChips.setPadding(dp(4), dp(4), dp(4), dp(4));
         final TextView[] statusViews = new TextView[2];
         String[] statusLabels = {"在用", "已退役"};
         for (int i = 0; i < 2; i++) {
             final int idx = i;
-            TextView chip = tv(statusLabels[i], 15, dimColor(), true);
+            TextView chip = tv(statusLabels[i], 16, dimColor(), true);
             chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(6), dp(12), dp(6), dp(12));
             chip.setMinHeight(dp(48));
-            LinearLayout.LayoutParams chp = weighted();
-            if (i > 0) chp.leftMargin = dp(8);
+            LinearLayout.LayoutParams chp = lp(0, dp(48));
+            chp.weight = 1;
+            if (i > 0) chp.leftMargin = dp(4);
             statusChips.addView(chip, chp);
             statusViews[i] = chip;
             applyPress(chip);
@@ -2310,12 +4362,12 @@ public class MainActivity extends Activity {
         final TextView[] reasonViews = new TextView[Logic.RETIRE_REASONS.length];
         for (int i = 0; i < Logic.RETIRE_REASONS.length; i++) {
             final int idx = i;
-            TextView chip = tv(Logic.RETIRE_REASONS[i], 14, dimColor(), true);
+            TextView chip = tv(Logic.RETIRE_REASONS[i], 16, dimColor(), true);
             chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(4), dp(12), dp(4), dp(12));
             chip.setMinHeight(dp(48));
             chip.setSingleLine(true);
-            LinearLayout.LayoutParams chp = weighted();
+            LinearLayout.LayoutParams chp = lp(0, dp(48));
+            chp.weight = 1;
             if (i > 0) chp.leftMargin = dp(8);
             reasonChips.addView(chip, chp);
             reasonViews[i] = chip;
@@ -2327,22 +4379,26 @@ public class MainActivity extends Activity {
         }
         retireBox.addView(reasonChips, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        retireBox.addView(fieldLabel("退役日期 *", R.drawable.ic_field_calendar));
-        final TextView retireDateBtn = glassBtn(
-                Logic.dateLabel(rymd[0], rymd[1], rymd[2]) + "  ▾", textColor());
-        retireDateBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        retireBox.addView(fieldLabel("退役日期 *"));
+        final TextView retireDateBtn = dateFieldBtn(
+                Logic.dateLabel(rymd[0], rymd[1], rymd[2]) + "  ▾");
         retireDateBtn.setOnClickListener(v -> openDatePicker("退役日期", rymd, () ->
                 retireDateBtn.setText(Logic.dateLabel(rymd[0], rymd[1], rymd[2]) + "  ▾")));
-        retireBox.addView(retireDateBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT,
+        retireBox.addView(retireDateBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        retireBox.addView(fieldLabel("转手价（可选，¥）"));
+        final EditText resaleIn = input("卖掉拿回的钱，填了日均按净成本算",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 20);
+        resaleIn.setSingleLine(true);
+        if (!isNew && draft.resaleValue > 0) resaleIn.setText(trimNumber(draft.resaleValue));
+        retireBox.addView(resaleIn, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView retireHint = tv("退役后平均每日价值冻结在退役日，不再继续摊薄；"
-                + "概览总价值与日均只计在用物品。", 12, dimColor(), false);
-        retireHint.setPadding(dp(4), dp(8), dp(4), 0);
+        TextView retireHint = tv("退役后日均冻结，不计入概览", 13, dimColor(), false);
+        retireHint.setPadding(0, dp(12), 0, 0);
         retireBox.addView(retireHint);
         retireBox.setVisibility(retiredSel[0] ? View.VISIBLE : View.GONE);
         body.addView(retireBox, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        styleChoiceChips(statusViews, statusLabels, retiredSel[0] ? "已退役" : "在用");
+        styleSegmented(statusViews, statusLabels, retiredSel[0] ? "已退役" : "在用");
         styleChoiceChips(reasonViews, Logic.RETIRE_REASONS, reasonSel[0]);
         for (int i = 0; i < 2; i++) {
             final int idx = i;
@@ -2352,12 +4408,12 @@ public class MainActivity extends Activity {
                     reasonSel[0] = "其他"; // 默认原因，不留空
                     styleChoiceChips(reasonViews, Logic.RETIRE_REASONS, reasonSel[0]);
                 }
-                styleChoiceChips(statusViews, statusLabels, retiredSel[0] ? "已退役" : "在用");
+                styleSegmented(statusViews, statusLabels, retiredSel[0] ? "已退役" : "在用");
                 animateRowVisibility(retireBox, retiredSel[0]);
             });
         }
 
-        TextView cancelBtn = glassBtn("取消", dimColor());
+        TextView cancelBtn = secondaryBtn("取消", textColor());
         final TextView saveBtn = primaryBtn(isNew ? "添加" : "保存");
         final Layer[] holder = new Layer[1];
         CappedLayout panel = sheetSkeleton(isNew ? "添加物品" : "编辑物品", body,
@@ -2371,9 +4427,27 @@ public class MainActivity extends Activity {
                 store.photoFile(formPendingPhoto).delete();
             }
         }, true);
+        // 未保存改动签名：任一字段与打开时不同，关层先确认放弃
+        final java.util.function.Supplier<String> itemSignature = () ->
+                nameIn.getText() + "|" + valueIn.getText() + "|" + ymd[0] + "-" + ymd[1]
+                        + "-" + ymd[2] + "|" + catIn.getText() + "|" + noteIn.getText()
+                        + "|" + retiredSel[0] + "|"
+                        + (retiredSel[0] ? reasonSel[0] + "|" + rymd[0] + "-"
+                                + rymd[1] + "-" + rymd[2] + "|" + resaleIn.getText()
+                                : "")
+                        + "|" + wymd[0] + "-" + wymd[1] + "-" + wymd[2]
+                        + "|" + formPendingPhoto;
+        final String itemInitialSignature = itemSignature.get();
+        holder[0].dirtyCheck = () -> !formSaved
+                && !itemInitialSignature.equals(itemSignature.get());
         cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
+        final boolean[] dupConfirmed = {false};
         saveBtn.setOnClickListener(v -> {
             if (saving) return; // 连点不重复建条
+            if (!isNew && !store.items.contains(draft)) {
+                toast("这件物品已被删除，无法保存");
+                return;
+            }
             if (formPickInProgress) { toast("照片还在处理中，稍等一下"); return; }
             String name = nameIn.getText().toString().trim();
             double value = Logic.parseMoney(valueIn.getText().toString());
@@ -2387,6 +4461,26 @@ public class MainActivity extends Activity {
             }
             if (catIn.getText().toString().trim().length() > 30) { toast("分类太长了（最多 30 字）"); return; }
             if (noteIn.getText().toString().trim().length() > 500) { toast("备注太长了（最多 500 字）"); return; }
+            String resaleRaw = resaleIn.getText().toString().trim();
+            double resale = resaleRaw.isEmpty() ? 0 : Logic.parseMoney(resaleRaw);
+            if (retiredSel[0]) {
+                String serr = Logic.validateResale(resaleRaw.isEmpty(), resale);
+                if (serr != null) { toast(serr); return; }
+            }
+            // 重复录入提醒（不拦截）：已有同名物品先确认
+            boolean dupName = false;
+            for (Store.Item x : store.items) {
+                if (x != draft && Logic.sameName(x.name, name)) { dupName = true; break; }
+            }
+            if (dupName && !dupConfirmed[0]) {
+                confirmDialog("确认一下",
+                        "已经有一件叫「" + name + "」的物品了，确定再添加一件吗？",
+                        "仍要保存", "返回修改", () -> {
+                            dupConfirmed[0] = true;
+                            saveBtn.performClick();
+                        });
+                return;
+            }
             saving = true;
             saveBtn.setEnabled(false);
             // 全字段快照：保存失败完整回滚，不把未落盘的值留在内存里
@@ -2396,6 +4490,8 @@ public class MainActivity extends Activity {
             boolean oRetired = draft.retired;
             int oRY = draft.retireYear, oRM = draft.retireMonth, oRD = draft.retireDay;
             String oReason = draft.retireReason;
+            double oResale = draft.resaleValue;
+            int oWY = draft.warrantyYear, oWM = draft.warrantyMonth, oWD = draft.warrantyDay;
             boolean fromDetail = !isNew && layers.size() >= 2;
             draft.name = name;
             draft.value = value;
@@ -2410,6 +4506,11 @@ public class MainActivity extends Activity {
                 draft.retireYear = 0; draft.retireMonth = 0; draft.retireDay = 0;
                 draft.retireReason = "";
             }
+            // 在用时保留原转手价（隐藏字段不拦保存也不被误改），再退役不用重填
+            if (retiredSel[0]) draft.resaleValue = resale;
+            draft.warrantyYear = wymd[0];
+            draft.warrantyMonth = wymd[1];
+            draft.warrantyDay = wymd[2];
             String oldPhoto = draft.photo;
             draft.photo = formPendingPhoto;
             if (isNew) store.items.add(draft);
@@ -2421,6 +4522,8 @@ public class MainActivity extends Activity {
                 draft.retired = oRetired;
                 draft.retireYear = oRY; draft.retireMonth = oRM; draft.retireDay = oRD;
                 draft.retireReason = oReason;
+                draft.resaleValue = oResale;
+                draft.warrantyYear = oWY; draft.warrantyMonth = oWM; draft.warrantyDay = oWD;
                 draft.photo = oldPhoto;
                 saving = false;
                 saveBtn.setEnabled(true);
@@ -2432,18 +4535,17 @@ public class MainActivity extends Activity {
             }
             saving = false;
             closeAllLayers();
-            if (isNew) highlightId = draft.id;
+            if (isNew && tab == TAB_ITEMS) highlightId = draft.id;
             // 新条目被当前搜索/状态筛选藏住时清掉筛选让它可见，不让用户以为没加上
-            boolean hiddenNew = isNew && !visibleItems().contains(draft);
+            boolean hiddenNew = tab == TAB_ITEMS && !visibleItems().contains(draft);
             if (hiddenNew) {
-                searchText = ""; searchByTab[tab] = ""; statusMode = 0;
-                suppressSearchWatcher = true;
-                searchView.setText("");
-                suppressSearchWatcher = false;
-                clearSearchBtn.setVisibility(View.GONE);
+                clearListSearch(TAB_ITEMS);
+                statusMode = 0;
+                categoryFilter = "";
             }
             refreshAll(isNew);
-            toast(hiddenNew ? "已添加（已清除搜索/筛选以便显示）"
+            toast(hiddenNew ? (isNew ? "已添加" : "已保存")
+                            + "（已清除搜索/筛选以便显示）"
                     : isNew ? "已添加" : "已保存");
             if (fromDetail) { openGuard.remove("itemDetail" + draft.id); openItemDetail(draft); }
         });
@@ -2456,18 +4558,22 @@ public class MainActivity extends Activity {
 
     private void updateFormPhotoPreview(String nameForTile) {
         if (formPhotoPreview == null) return;
-        if (!formPendingPhoto.isEmpty() && store.photoFile(formPendingPhoto).exists()) {
-            formPhotoPreview.setBackground(solid(dark ? 0xFF2C2C34 : 0xFFE8E8EE, 22));
+        boolean hasPhoto = !formPendingPhoto.isEmpty()
+                && store.photoFile(formPendingPhoto).exists();
+        if (formRemovePhotoBtn != null) {
+            formRemovePhotoBtn.setVisibility(hasPhoto ? View.VISIBLE : View.GONE);
+        }
+        if (hasPhoto) {
+            formPhotoPreview.setBackground(solid(fillColor(), 16));
             loadPhotoAsync(formPhotoPreview, formPendingPhoto, 900);
             if (formPhotoBtn != null) formPhotoBtn.setText("换照片");
             return;
         }
         formPhotoPreview.setTag(null);
         formPhotoPreview.setImageBitmap(null);
-        int[] g = TILE_GRADIENTS[Logic.tileIndex(nameForTile, TILE_GRADIENTS.length)];
-        GradientDrawable gd = new GradientDrawable(GradientDrawable.Orientation.TL_BR, g);
-        gd.setCornerRadius(dp(22));
-        formPhotoPreview.setBackground(gd);
+        int tint = dark ? fillColor()
+                : TILE_TINTS[Logic.tileIndex(nameForTile, TILE_TINTS.length)];
+        formPhotoPreview.setBackground(solid(tint, 16));
         if (formPhotoBtn != null) formPhotoBtn.setText("选照片");
     }
 
@@ -2652,84 +4758,75 @@ public class MainActivity extends Activity {
         if (guarded("accountDetail" + ac.id)) return;
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        // 头部：品牌图标 + App 名（图标库未加载完先首字母，加载完重开详情即换）
         if (!IconLib.isLoaded()) {
             IconLib.ensureLoaded(this, () -> {
-                if (tab == 1 && layers.isEmpty()) refreshList(false);
+                if ((tab == TAB_ACCOUNT || tab == TAB_SEARCH) && layers.isEmpty()) {
+                    refreshList(false);
+                }
             });
         }
+        // 头部：图标 56 + 置顶文字按钮（标题行已是账号名，不重复大名）
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(2), dp(6), dp(2), dp(12));
-        head.addView(accountTile(ac, 64), lp(dp(64), dp(64)));
-        TextView headName = tv(ac.appName, 22, textColor(), true);
-        headName.setSingleLine(true);
-        headName.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams hnp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hnp.weight = 1;
-        hnp.setMargins(dp(16), 0, 0, 0);
-        head.addView(headName, hnp);
+        head.setPadding(0, dp(4), 0, dp(12));
+        head.addView(accountTile(ac, 56), lp(dp(56), dp(56)));
+        View headSpacer = new View(this);
+        LinearLayout.LayoutParams hsp = lp(0, 1);
+        hsp.weight = 1;
+        head.addView(headSpacer, hsp);
+        final TextView pinBtn = textBtn(ac.pinned ? "✓ 已置顶" : "置顶",
+                ac.pinned ? accentText() : dimColor());
+        pinBtn.setOnClickListener(v -> {
+            togglePin(ac);
+            pinBtn.setText(ac.pinned ? "✓ 已置顶" : "置顶");
+            pinBtn.setTextColor(ac.pinned ? accentText() : dimColor());
+        });
+        head.addView(pinBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         body.addView(head);
         for (int i = 0; i < 4; i++) {
             java.util.List<String> ids = Logic.cleanIdentifiers(i, ac.identifierLists[i]);
             for (int j = 0; j < ids.size(); j++) {
                 final int idx = i;
                 final String idValue = ids.get(j);
+                body.addView(hairline(0));
                 LinearLayout r = new LinearLayout(this);
                 r.setOrientation(LinearLayout.HORIZONTAL);
                 r.setGravity(Gravity.CENTER_VERTICAL);
-                r.setPadding(dp(2), dp(11), dp(2), dp(11));
-                if (j == 0) {
-                    TextView tag = tv(Logic.METHOD_NAMES[i], 12, Color.WHITE, true);
-                    tag.setBackground(solid(tileColor(i), 9));
-                    tag.setPadding(dp(8), dp(4), dp(9), dp(4));
-                    tag.setGravity(Gravity.CENTER);
-                    tag.setSingleLine(true);
-                    tag.setMinWidth(dp(76));
-                    tag.setCompoundDrawables(methodIcon(i, Color.WHITE, 13), null, null, null);
-                    tag.setCompoundDrawablePadding(dp(4));
-                    r.addView(tag, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT));
-                } else {
-                    // 同方式后续条目：留空位对齐，不重复标签
-                    View spacer = new View(this);
-                    spacer.setMinimumWidth(dp(76));
-                    r.addView(spacer, lp(dp(76), dp(1)));
-                }
+                r.setMinimumHeight(dp(56));
+                // 方式名纯文字 L3 dim 宽 64，同方式后续行留空对齐
+                TextView tag = tv(j == 0 ? Logic.METHOD_NAMES[i] : "", 13, dimColor(), false);
+                tag.setSingleLine(true);
+                r.addView(tag, lp(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
                 // 标识不开放长按复制：复制走右侧按钮（敏感标记+60 秒自动清）
                 TextView v = tv(idValue, 16, textColor(), false);
                 LinearLayout.LayoutParams vp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
                 vp.weight = 1;
-                vp.setMargins(dp(12), 0, dp(8), 0);
+                vp.setMargins(0, 0, dp(4), 0);
                 r.addView(v, vp);
-                TextView copy = tv("复制", 14, accentText(), true);
-                copy.setBackground(ripple(glass(14, dark ? 110 : 165)));
-                copy.setPadding(dp(14), dp(11), dp(14), dp(11));
+                TextView copy = textBtn("复制", textColor());
                 copy.setOnClickListener(x -> copyText(Logic.METHOD_NAMES[idx] + "账号", idValue));
-                r.addView(copy, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                r.addView(copy, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
                 body.addView(r);
             }
         }
-        // 密码行：默认掩码，眼睛切换，复制（plain 提升到方法级，关层时清掉）
+        // 密码行：默认掩码，显示切换，复制（plain 关层时清掉）
         final String[] plain = {null};
         if (!ac.passwordEnc.isEmpty()) {
+            body.addView(hairline(0));
             LinearLayout r = new LinearLayout(this);
             r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL);
-            r.setPadding(dp(2), dp(11), dp(2), dp(11));
-            TextView l = tv("密码", 15, dimColor(), false);
+            r.setMinimumHeight(dp(56));
+            TextView l = tv("密码", 13, dimColor(), false);
             r.addView(l, lp(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
             final TextView v = tv("••••••••", 16, textColor(), false);
             LinearLayout.LayoutParams vp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
             vp.weight = 1;
-            vp.setMargins(dp(12), 0, dp(8), 0);
+            vp.setMargins(0, 0, dp(4), 0);
             r.addView(v, vp);
             final boolean[] shown = {false};
-            TextView eye = tv("显示", 14, accentText(), true);
-            eye.setBackground(ripple(glass(14, dark ? 110 : 165)));
-            eye.setPadding(dp(14), dp(11), dp(14), dp(11));
+            TextView eye = textBtn("显示", textColor());
             eye.setOnClickListener(x -> {
                 if (!shown[0]) {
                     if (plain[0] == null) {
@@ -2752,62 +4849,55 @@ public class MainActivity extends Activity {
                     plain[0] = null; // 隐藏即清掉内存里的明文
                 }
                 v.setAlpha(0.25f);
-                v.animate().alpha(1f).setDuration(180).start();
+                v.animate().alpha(1f).setDuration(160).setInterpolator(ENTER).start();
             });
-            r.addView(eye, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            TextView copy = tv("复制", 14, accentText(), true);
-            copy.setBackground(ripple(glass(14, dark ? 110 : 165)));
-            copy.setPadding(dp(14), dp(11), dp(14), dp(11));
-            LinearLayout.LayoutParams cp2 = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            cp2.leftMargin = dp(8);
+            r.addView(eye, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+            TextView copy = textBtn("复制", textColor());
             copy.setOnClickListener(x -> {
                 try {
-                    String p = plain[0] != null ? plain[0] : Store.decryptPassword(ac.passwordEnc);
-                    plain[0] = p;
-                    copyPassword(p);
+                    String pw = plain[0] != null ? plain[0] : Store.decryptPassword(ac.passwordEnc);
+                    plain[0] = pw;
+                    copyPassword(pw);
                 } catch (Exception e) {
                     showInfoDialog("密码解密失败",
                             "这条密码解不开了（可能是系统密钥被清除）。点「编辑」重新设置密码即可。");
                 }
             });
-            r.addView(copy, cp2);
+            r.addView(copy, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
             body.addView(r);
         } else {
-            body.addView(detailRow("密码", "未记录"));
+            addDetailRow(body, "密码", "未记录");
         }
         if (!ac.website.isEmpty()) {
-            View webRow = detailRow("网址", ac.website);
-            webRow.setOnClickListener(v -> openWebsite(ac.website));
-            body.addView(webRow);
+            body.addView(hairline(0));
+            LinearLayout r = new LinearLayout(this);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            r.setPadding(0, dp(12), 0, dp(12));
+            r.setMinimumHeight(dp(52));
+            r.setBackground(ripple(solid(Color.TRANSPARENT, 0)));
+            TextView l = tv("网址", 13, dimColor(), false);
+            r.addView(l, lp(dp(88), ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView v = tv(ac.website, 16, textColor(), true);
+            LinearLayout.LayoutParams vp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            vp.weight = 1;
+            r.addView(v, vp);
+            r.setOnClickListener(x -> openWebsite(ac.website));
+            body.addView(r);
         }
-        if (!ac.note.isEmpty()) body.addView(detailRow("备注", ac.note));
-        TextView hint = tv("密码经系统密钥加密后只存本机；重要账号仍建议另用专业密码管理器。",
-                12, dimColor(), false);
-        hint.setPadding(dp(2), dp(14), dp(2), dp(2));
+        if (!ac.note.isEmpty()) addDetailRow(body, "备注", ac.note);
+        TextView hint = tv("密码加密存本机", 13, dimColor(), false);
+        hint.setPadding(0, dp(16), 0, 0);
         body.addView(hint);
 
-        TextView delBtn = glassBtn("删除", danger());
+        TextView delBtn = secondaryBtn("删除", danger());
         TextView editBtn = primaryBtn("编辑");
         final Layer[] holder = new Layer[1];
-        CappedLayout panel = sheetSkeleton(ac.appName, body, footerPair(delBtn, editBtn), holder);
+        CappedLayout panel = sheetSkeleton(ac.appName, body, footerPair(delBtn, editBtn), holder,
+                MascotView.PEEK);
         holder[0] = pushLayer(panel, true, () -> plain[0] = null);
+        holder[0].returnFocusToSearch = true;
         editBtn.setOnClickListener(v -> openAccountForm(ac));
-        delBtn.setOnClickListener(v -> confirmDelete("删除账号",
-                "确定删除「" + ac.appName + "」的记录？", () -> {
-                    closeAllLayers();
-                    deleteCardCollapse(ac.id, () -> {
-                        int idx = store.accounts.indexOf(ac);
-                        store.accounts.remove(ac);
-                        if (!persistOrWarn()) {
-                            store.accounts.add(Math.max(0, idx), ac);
-                            refreshAll(false);
-                            return;
-                        }
-                        refreshAll(false);
-                        toast("已删除");
-                    });
-                }));
+        delBtn.setOnClickListener(v -> deleteAccountFlow(ac));
     }
 
     private void openAccountForm(final Store.Account editing) {
@@ -2816,6 +4906,7 @@ public class MainActivity extends Activity {
         final Store.Account draft = isNew ? new Store.Account() : editing;
         final boolean[] selected = new boolean[4];
         for (int i = 0; i < 4; i++) selected[i] = draft.hasMethod(i);
+        if (isNew) selected[1] = true; // 新建预选最常用的手机号，少点一步
 
         // 编辑时预解密密码回填；失败明确提示并允许重设
         String existingPlain = "";
@@ -2830,8 +4921,8 @@ public class MainActivity extends Activity {
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.addView(fieldLabel("App 名称 *"));
-        final EditText nameIn = input("比如：支付宝、微信、淘宝、B站", InputType.TYPE_CLASS_TEXT, 60);
+        body.addView(fieldLabel("账号名称 *"));
+        final EditText nameIn = input("账号名称", InputType.TYPE_CLASS_TEXT, 60);
         nameIn.setSingleLine(true);
         if (!isNew) nameIn.setText(draft.appName);
         body.addView(nameIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -2839,25 +4930,19 @@ public class MainActivity extends Activity {
         // 图标预览行：输入名称自动匹配品牌图标，可手动选/恢复自动
         final String[] chosenIcon = {draft.icon == null ? "" : draft.icon};
         final boolean[] iconManual = {!chosenIcon[0].isEmpty()};
-        body.addView(fieldLabel("App 图标"));
+        body.addView(fieldLabel("图标"));
         LinearLayout iconRow = new LinearLayout(this);
         iconRow.setOrientation(LinearLayout.HORIZONTAL);
         iconRow.setGravity(Gravity.CENTER_VERTICAL);
         final FrameLayout iconPreview = new FrameLayout(this);
-        iconRow.addView(iconPreview, lp(dp(58), dp(58)));
+        iconRow.addView(iconPreview, lp(dp(56), dp(56)));
         final TextView iconState = tv("", 13, dimColor(), false);
         LinearLayout.LayoutParams isp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         isp.weight = 1;
-        isp.setMargins(dp(14), 0, dp(10), 0);
+        isp.setMargins(dp(12), 0, dp(4), 0);
         iconRow.addView(iconState, isp);
-        TextView pickBtn = tv("选择图标", 14, accentText(), true);
-        pickBtn.setBackground(ripple(glass(16, dark ? 110 : 165)));
-        pickBtn.setPadding(dp(16), dp(12), dp(16), dp(12));
-        pickBtn.setMinHeight(dp(48));
-        pickBtn.setGravity(Gravity.CENTER);
-        applyPress(pickBtn);
-        iconRow.addView(pickBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView pickBtn = textBtn("选择图标", textColor());
+        iconRow.addView(pickBtn, lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         body.addView(iconRow, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         final Runnable refreshIconPreview = () -> {
@@ -2882,7 +4967,7 @@ public class MainActivity extends Activity {
                                 ? "\n点图标恢复自动匹配"
                                 : "\n改名会自动重新匹配"));
             } else {
-                iconPreview.addView(letterTile(name.isEmpty() ? "?" : name, 58),
+                iconPreview.addView(letterTile(name.isEmpty() ? "?" : name, 56),
                         new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT));
                 iconState.setText(!IconLib.isLoaded() ? "图标库加载中…"
@@ -2913,9 +4998,10 @@ public class MainActivity extends Activity {
             @Override public void afterTextChanged(Editable e) {}
         });
 
+        body.addView(groupLabel("注册方式", false));
         body.addView(fieldLabel("注册方式（可多选，至少一种）*"));
         LinearLayout chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setOrientation(LinearLayout.VERTICAL);
         final TextView[] chipViews = new TextView[4];
         final LinearLayout[] idRows = new LinearLayout[4];
         final LinearLayout[] idListBoxes = new LinearLayout[4];
@@ -2928,36 +5014,25 @@ public class MainActivity extends Activity {
         for (Store.Account ac : store.accounts) allAccountIds.add(ac.identifierLists);
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            TextView chip = tv(Logic.METHOD_NAMES[i], 15, dimColor(), true);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(6), dp(12), dp(6), dp(12));
-            chip.setMinHeight(dp(48));
+            TextView chip = tv(Logic.METHOD_NAMES[i], 16, dimColor(), true);
+            chip.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(16), 0, dp(12), 0);
+            chip.setMinHeight(dp(52));
             chip.setSingleLine(true);
-            chip.setEllipsize(TextUtils.TruncateAt.END);
-            chip.setCompoundDrawablePadding(dp(4));
-            LinearLayout.LayoutParams chp = weighted();
-            if (i > 0) chp.leftMargin = dp(8);
-            chips.addView(chip, chp);
+            chip.setCompoundDrawablePadding(dp(8));
             chipViews[i] = chip;
             applyPress(chip);
             chip.setOnClickListener(v -> {
-                chip.setScaleX(0.94f); chip.setScaleY(0.94f);
-                chip.animate().scaleX(1f).scaleY(1f).setDuration(180)
-                        .setInterpolator(new DecelerateInterpolator()).start();
                 selected[idx] = !selected[idx];
                 if (!selected[idx]) {
-                    // 焦点若在将被清掉的行里先清掉收键盘，免得焦点串回搜索框
+                    // 焦点若在将被隐藏的行里先清掉收键盘，免得焦点串回搜索框。
+                    // 标识只隐藏不清空：手滑点错重新勾选即恢复；
+                    // 保存时未选方式不落盘（doSave 按 selected 取舍）。
                     View cur = getCurrentFocus();
                     if (cur != null && idRows[idx] != null
                             && isDescendantOf(cur, idRows[idx])) {
                         clearFocusAndHideKeyboard();
                     }
-                    // 取消勾选清全部标识不残留，只留一行空的
-                    idListBoxes[idx].removeAllViews();
-                    idInputs[idx].clear();
-                    addIdentifierRow(idListBoxes[idx], idInputs[idx], idx, "", false,
-                            () -> { if (quickRefreshers[idx] != null) quickRefreshers[idx].run(); });
-                    if (quickRefreshers[idx] != null) quickRefreshers[idx].run();
                 }
                 styleMethodChips(chipViews, selected);
                 animateRowVisibility(idRows[idx], selected[idx]);
@@ -2966,13 +5041,26 @@ public class MainActivity extends Activity {
                 }
             });
         }
+        for (int r = 0; r < 2; r++) {
+            LinearLayout chipRow = new LinearLayout(this);
+            chipRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 2; c++) {
+                LinearLayout.LayoutParams chp = lp(0, dp(52));
+                chp.weight = 1;
+                if (c > 0) chp.leftMargin = dp(8);
+                chipRow.addView(chipViews[r * 2 + c], chp);
+            }
+            LinearLayout.LayoutParams crp = lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+            if (r > 0) crp.topMargin = dp(8);
+            chips.addView(chipRow, crp);
+        }
         body.addView(chips, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             LinearLayout rowBox = new LinearLayout(this);
             rowBox.setOrientation(LinearLayout.VERTICAL);
-            rowBox.addView(fieldLabel(Logic.METHOD_NAMES[i] + "账号 *（可添加多个）"));
+            rowBox.addView(fieldLabel(Logic.METHOD_NAMES[i] + "账号 *"));
             LinearLayout listBox = new LinearLayout(this);
             listBox.setOrientation(LinearLayout.VERTICAL);
             rowBox.addView(listBox, lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2995,9 +5083,9 @@ public class MainActivity extends Activity {
             final java.util.List<String> quickValues =
                     Logic.distinctIdentifiers(idx, allAccountIds);
             if (!quickValues.isEmpty()) {
-                TextView quickLabel = tv("已添加过的" + Logic.METHOD_NAMES[idx]
-                        + "，点一下填入", 12, dimColor(), false);
-                quickLabel.setPadding(dp(4), dp(10), dp(4), dp(6));
+                TextView quickLabel = tv("已添加过的" + Logic.METHOD_NAMES[idx],
+                        13, dimColor(), false);
+                quickLabel.setPadding(0, dp(12), 0, dp(4));
                 rowBox.addView(quickLabel);
                 HorizontalScrollView quickScroll = new HorizontalScrollView(this);
                 quickScroll.setHorizontalScrollBarEnabled(false);
@@ -3006,14 +5094,13 @@ public class MainActivity extends Activity {
                 final java.util.List<TextView> quickChips = new ArrayList<>();
                 for (String qv : quickValues) {
                     final String value = qv;
-                    TextView qc = tv(value, 14, accentText(), true);
+                    TextView qc = tv(value, 13, dimColor(), true);
                     qc.setGravity(Gravity.CENTER);
                     qc.setSingleLine(true);
                     qc.setEllipsize(TextUtils.TruncateAt.END);
                     qc.setMaxWidth(dp(230));
-                    qc.setMinHeight(dp(48));
-                    qc.setPadding(dp(16), dp(12), dp(16), dp(12));
-                    qc.setBackground(ripple(glass(18, dark ? 110 : 165)));
+                    qc.setPadding(dp(14), 0, dp(14), 0);
+                    qc.setBackground(ripple(fillBg(999)));
                     applyPress(qc);
                     qc.setContentDescription("填入已添加过的" + Logic.METHOD_NAMES[idx]
                             + " " + value);
@@ -3045,11 +5132,16 @@ public class MainActivity extends Activity {
                         focusAndShowKeyboard(filled);
                         if (quickRefreshers[idx] != null) quickRefreshers[idx].run();
                     });
+                    FrameLayout qcWrap = new FrameLayout(this);
+                    qcWrap.addView(qc, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, dp(36),
+                            Gravity.CENTER_VERTICAL));
+                    qcWrap.setOnClickListener(v -> qc.performClick());
+                    qcWrap.setOnLongClickListener(v -> qc.performLongClick());
                     LinearLayout.LayoutParams qcp = lp(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
                     if (!quickChips.isEmpty()) qcp.leftMargin = dp(8);
-                    quickRow.addView(qc, qcp);
+                    quickRow.addView(qcWrap, qcp);
                     quickChips.add(qc);
                 }
                 quickScroll.addView(quickRow, new HorizontalScrollView.LayoutParams(
@@ -3068,7 +5160,7 @@ public class MainActivity extends Activity {
                                 Logic.normalizeIdentifier(idx, quickValues.get(k)));
                         TextView qc = quickChips.get(k);
                         qc.setText((already ? "✓ " : "") + quickValues.get(k));
-                        qc.setTextColor(already ? dimColor() : accentText());
+                        qc.setTextColor(dimColor());
                         qc.setAlpha(already ? 0.45f : 1f);
                         qc.setContentDescription((already ? "已填入 " : "填入已添加过的"
                                 + Logic.METHOD_NAMES[idx] + " ") + quickValues.get(k));
@@ -3076,12 +5168,9 @@ public class MainActivity extends Activity {
                 };
                 quickRefreshers[idx].run();
             }
-            TextView addBtn = tv("＋ 添加" + Logic.METHOD_NAMES[i], 14, accentText(), true);
-            addBtn.setBackground(ripple(glass(16, dark ? 110 : 165)));
-            addBtn.setPadding(dp(16), dp(12), dp(16), dp(12));
-            addBtn.setMinHeight(dp(48));
-            addBtn.setGravity(Gravity.CENTER);
-            applyPress(addBtn);
+            TextView addBtn = textBtn("＋ 添加" + Logic.METHOD_NAMES[i], textColor());
+            addBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            addBtn.setPadding(0, 0, dp(12), 0);
             addBtn.setOnClickListener(v -> {
                 if (idInputs[idx].size() >= Logic.MAX_IDENTIFIERS_PER_METHOD) {
                     toast(Logic.METHOD_NAMES[idx] + "最多添加 "
@@ -3093,9 +5182,8 @@ public class MainActivity extends Activity {
                         () -> { if (quickRefreshers[idx] != null) quickRefreshers[idx].run(); });
                 focusAndShowKeyboard(added);
             });
-            LinearLayout.LayoutParams abp = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            abp.topMargin = dp(8);
+            LinearLayout.LayoutParams abp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+            abp.topMargin = dp(4);
             rowBox.addView(addBtn, abp);
             rowBox.setVisibility(selected[i] ? View.VISIBLE : View.GONE);
             body.addView(rowBox, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -3103,7 +5191,8 @@ public class MainActivity extends Activity {
         }
         styleMethodChips(chipViews, selected);
 
-        body.addView(fieldLabel("密码（可选，加密存本机）", R.drawable.ic_field_lock));
+        body.addView(groupLabel("密码", false));
+        body.addView(fieldLabel("密码（可选，加密存本机）"));
         LinearLayout pwRow = new LinearLayout(this);
         pwRow.setOrientation(LinearLayout.HORIZONTAL);
         pwRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -3114,12 +5203,10 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams pwp = weighted();
         pwRow.addView(pwIn, pwp);
         final boolean[] pwShown = {false};
-        TextView eye = tv("显示", 14, accentText(), true);
-        eye.setBackground(ripple(glass(16, dark ? 110 : 165)));
-        eye.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams eyp = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        eyp.leftMargin = dp(10);
+        TextView eye = textBtn("显示", textColor());
+        eye.setMinWidth(dp(52));
+        LinearLayout.LayoutParams eyp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        eyp.leftMargin = dp(4);
         eye.setOnClickListener(v -> {
             pwShown[0] = !pwShown[0];
             int sel = pwIn.getSelectionEnd();
@@ -3130,34 +5217,78 @@ public class MainActivity extends Activity {
             eye.setText(pwShown[0] ? "隐藏" : "显示");
         });
         pwRow.addView(eye, eyp);
+        TextView genBtn = textBtn("生成", textColor());
+        genBtn.setMinWidth(dp(52));
+        genBtn.setContentDescription("生成强密码");
+        LinearLayout.LayoutParams gbp = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        gbp.leftMargin = dp(4);
+        pwRow.addView(genBtn, gbp);
         body.addView(pwRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final Runnable doGenerate = () -> {
+            pwIn.setText(Logic.generatePassword(16, new java.security.SecureRandom()));
+            if (!pwShown[0]) eye.performClick(); // 生成后直接显示，方便抄录核对
+            pwIn.setSelection(pwIn.getText().length());
+            toast("已生成强密码，保存后加密存本机");
+        };
+        genBtn.setOnClickListener(v -> {
+            if (pwIn.getText().toString().isEmpty()) {
+                doGenerate.run();
+            } else {
+                confirmDialog("生成新密码？", "会覆盖当前填写的密码，确定吗？",
+                        "生成", "取消", doGenerate);
+            }
+        });
         if (decryptFailed) {
             TextView warn = tv("⚠ 这条旧密码解密失败，保存时将用上面新填的密码覆盖；留空则清除密码记录。",
                     13, danger(), false);
-            warn.setPadding(dp(4), dp(8), dp(4), dp(0));
+            warn.setPadding(0, dp(8), 0, 0);
             body.addView(warn);
         }
 
-        body.addView(fieldLabel("网址（可选）", R.drawable.ic_field_globe));
+        body.addView(groupLabel("其他", false));
+        body.addView(fieldLabel("网址（可选）"));
         final EditText webIn = input("比如：example.com",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, 200);
         webIn.setSingleLine(true);
         if (!isNew) webIn.setText(draft.website);
         body.addView(webIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        body.addView(fieldLabel("备注（可选）", R.drawable.ic_field_note));
+        body.addView(fieldLabel("备注（可选）"));
         final EditText noteIn = input("注册时间、绑定信息等",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, 500);
         noteIn.setMinLines(2);
         if (!isNew) noteIn.setText(draft.note);
         body.addView(noteIn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView cancelBtn = glassBtn("取消", dimColor());
+        TextView cancelBtn = secondaryBtn("取消", textColor());
         final TextView saveBtn = primaryBtn(isNew ? "添加" : "保存");
         final Layer[] holder = new Layer[1];
         CappedLayout panel = sheetSkeleton(isNew ? "添加账号" : "编辑账号", body,
                 footerPair(cancelBtn, saveBtn), holder);
         holder[0] = pushLayer(panel, true, () -> pwIn.setText(""), true);
+        final java.util.function.Supplier<String> accountSignature = () -> {
+            StringBuilder sb = new StringBuilder();
+            sb.append(nameIn.getText()).append('|');
+            for (int i = 0; i < 4; i++) {
+                java.util.List<String> vals = collectInputs(idInputs[i]);
+                boolean any = false;
+                for (String v : vals) if (!v.trim().isEmpty()) any = true;
+                // 勾了空方式不算改动（什么都没填关层不误报）
+                sb.append(selected[i] && any).append(':');
+                for (String v : vals) sb.append(v).append(',');
+                sb.append('|');
+            }
+            sb.append(pwIn.getText()).append('|').append(webIn.getText())
+                    .append('|').append(noteIn.getText()).append('|')
+                    .append(iconManual[0]).append(':').append(chosenIcon[0]);
+            return sb.toString();
+        };
+        final boolean decryptFailedFinal = decryptFailed;
+        final String existingPlainFinal = existingPlain;
+        final String accountInitialSignature = accountSignature.get();
+        final boolean[] accountSaved = {false};
+        holder[0].dirtyCheck = () -> !accountSaved[0]
+                && !accountInitialSignature.equals(accountSignature.get());
         cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
 
         final Runnable doSave = () -> {
@@ -3213,24 +5344,27 @@ public class MainActivity extends Activity {
                 return;
             }
             saving = false;
+            accountSaved[0] = true;
             closeAllLayers();
-            if (isNew) highlightId = draft.id;
-            boolean hiddenNew = isNew && !visibleAccounts().contains(draft);
+            if (isNew && tab == TAB_ACCOUNT) highlightId = draft.id;
+            boolean hiddenNew = tab == TAB_ACCOUNT && !visibleAccounts().contains(draft);
             if (hiddenNew) {
-                searchText = ""; searchByTab[tab] = ""; filterMode = 0;
-                suppressSearchWatcher = true;
-                searchView.setText("");
-                suppressSearchWatcher = false;
-                clearSearchBtn.setVisibility(View.GONE);
+                clearListSearch(TAB_ACCOUNT);
+                filterMode = 0;
             }
             refreshAll(isNew);
-            toast(hiddenNew ? "已添加（已清除搜索/筛选以便显示）"
+            toast(hiddenNew ? (isNew ? "已添加" : "已保存")
+                            + "（已清除搜索/筛选以便显示）"
                     : isNew ? "已添加" : "已保存");
             if (fromDetail) { openGuard.remove("accountDetail" + draft.id); openAccountDetail(draft); }
         };
 
         saveBtn.setOnClickListener(v -> {
             if (saving) return;
+            if (!isNew && !store.accounts.contains(draft)) {
+                toast("这条账号已被删除，无法保存");
+                return;
+            }
             @SuppressWarnings("unchecked")
             java.util.List<String>[] ids = new java.util.List[4];
             for (int i = 0; i < 4; i++) ids[i] = collectInputs(idInputs[i]);
@@ -3255,6 +5389,67 @@ public class MainActivity extends Activity {
                         warn.append("· ").append(idv).append("：").append(w);
                     }
                 }
+            }
+            // 重复录入 / 弱密码 / 复用密码 / 清空密码提醒（都不拦截，合并一次确认）
+            String appName = nameIn.getText().toString().trim();
+            for (Store.Account x : store.accounts) {
+                if (x == draft) continue;
+                if (Logic.sameName(x.appName, appName)) {
+                    if (warn.length() > 0) warn.append("\n");
+                    warn.append("· 已经有一条「").append(appName)
+                            .append("」的账号记录了，确定再建一条吗？");
+                    break;
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                if (!selected[i]) continue;
+                for (String idv : Logic.cleanIdentifiers(i, ids[i])) {
+                    String key = Logic.normalizeIdentifier(i, idv);
+                    for (Store.Account x : store.accounts) {
+                        if (x == draft) continue;
+                        boolean dup = false;
+                        for (String other : Logic.cleanIdentifiers(i,
+                                x.identifierLists[i])) {
+                            if (key.equals(Logic.normalizeIdentifier(i, other))) {
+                                dup = true; break;
+                            }
+                        }
+                        if (dup) {
+                            if (warn.length() > 0) warn.append("\n");
+                            warn.append("· ").append(Logic.METHOD_NAMES[i])
+                                    .append(" ").append(idv).append(" 已绑在「")
+                                    .append(x.appName).append("」上");
+                            break;
+                        }
+                    }
+                }
+            }
+            String pwText = pwIn.getText().toString();
+            boolean pwChanged = isNew || !pwText.equals(existingPlainFinal);
+            String weakness = pwChanged ? Logic.passwordWeakness(pwText) : null;
+            if (weakness != null) {
+                if (warn.length() > 0) warn.append("\n");
+                warn.append("· ").append(weakness);
+            }
+            if (pwChanged && !pwText.isEmpty()) {
+                for (Store.Account x : store.accounts) {
+                    if (x == draft || x.passwordEnc.isEmpty()) continue;
+                    try {
+                        if (pwText.equals(Store.decryptPassword(x.passwordEnc))) {
+                            if (warn.length() > 0) warn.append("\n");
+                            warn.append("· 这个密码和「").append(x.appName)
+                                    .append("」用的是同一个，建议换一个");
+                            break;
+                        }
+                    } catch (Exception ignored) {
+                        // 旧密码解不开就跳过复用检测，不拦保存
+                    }
+                }
+            }
+            if (!isNew && pwText.isEmpty() && !draft.passwordEnc.isEmpty()
+                    && !decryptFailedFinal) {
+                if (warn.length() > 0) warn.append("\n");
+                warn.append("· 密码已清空，保存后这条账号将没有密码记录");
             }
             if (warn.length() > 0) {
                 confirmDialog("确认一下", warn.toString(), "仍要保存", "返回修改", doSave);
@@ -3316,15 +5511,15 @@ public class MainActivity extends Activity {
             });
         }
         row.addView(in, weighted());
-        final TextView del = tv("✕", 16, dimColor(), true);
+        final TextView del = tv("×", 18, dimColor(), true);
         del.setGravity(Gravity.CENTER);
-        del.setMinWidth(dp(48));
-        del.setMinHeight(dp(48));
-        del.setBackground(ripple(glass(16, dark ? 110 : 165)));
+        del.setMinWidth(dp(44));
+        del.setMinHeight(dp(44));
+        del.setBackground(ripple(solid(Color.TRANSPARENT, 12)));
+        del.setContentDescription("删除这一行");
         applyPress(del);
-        LinearLayout.LayoutParams dp2 = lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        dp2.leftMargin = dp(8);
+        LinearLayout.LayoutParams dp2 = lp(dp(44), dp(44));
+        dp2.leftMargin = dp(4);
         row.addView(del, dp2);
         in.setTag(del);
         final boolean[] rowDeleted = {false};
@@ -3350,7 +5545,7 @@ public class MainActivity extends Activity {
                 }
             }
             animateRowVisibility(row, false);
-            row.postDelayed(() -> listBox.removeView(row), 220);
+            row.postDelayed(() -> listBox.removeView(row), 240);
             if (onChanged != null) onChanged.run();
         });
         LinearLayout.LayoutParams rp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3373,29 +5568,42 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 单选 chips 样式（状态/退役原因共用）。 */
+    /** 选择块样式（退役原因）：选中墨黑底白字 ✓，未选 fill 底 dim 字。 */
     private void styleChoiceChips(TextView[] chips, String[] labels, String selectedLabel) {
         for (int i = 0; i < chips.length; i++) {
             boolean sel = labels[i].equals(selectedLabel);
-            chips[i].setTextColor(sel ? Color.WHITE : dimColor());
-            chips[i].setBackground(ripple(sel ? solid(accent(), 18)
-                    : glass(18, dark ? 110 : 165)));
+            chips[i].setTextColor(sel ? selText() : dimColor());
+            chips[i].setBackground(ripple(sel ? solid(selBg(), 16) : fillBg(16)));
             chips[i].setText((sel ? "✓ " : "") + labels[i]);
         }
     }
 
+    /** 分段控件样式（状态）：轨道 fill，指示块白底 + 轻影，选中墨黑字。 */
+    private void styleSegmented(TextView[] chips, String[] labels, String selectedLabel) {
+        for (int i = 0; i < chips.length; i++) {
+            boolean sel = labels[i].equals(selectedLabel);
+            chips[i].setTextColor(sel ? textColor() : dimColor());
+            chips[i].setBackground(ripple(sel
+                    ? solid(dark ? 0xFF3A3A3C : Color.WHITE, 999)
+                    : solid(Color.TRANSPARENT, 999)));
+            chips[i].setElevation(sel ? dp(2) : 0);
+            chips[i].setText(labels[i]);
+        }
+    }
+
+    /** 注册方式选择块：选中墨黑底白字 ✓，未选 fill 底 dim 字，图标随字色。 */
     private void styleMethodChips(TextView[] chips, boolean[] selected) {
         for (int i = 0; i < 4; i++) {
             if (selected[i]) {
-                chips[i].setTextColor(Color.WHITE);
-                chips[i].setBackground(ripple(solid(tileColor(i), 18)));
+                chips[i].setTextColor(selText());
+                chips[i].setBackground(ripple(solid(selBg(), 16)));
                 chips[i].setText("✓ " + Logic.METHOD_NAMES[i]);
-                chips[i].setCompoundDrawables(methodIcon(i, Color.WHITE, 15), null, null, null);
+                chips[i].setCompoundDrawables(methodIcon(i, selText(), 18), null, null, null);
             } else {
                 chips[i].setTextColor(dimColor());
-                chips[i].setBackground(ripple(glass(18, dark ? 110 : 165)));
+                chips[i].setBackground(ripple(fillBg(16)));
                 chips[i].setText(Logic.METHOD_NAMES[i]);
-                chips[i].setCompoundDrawables(methodIcon(i, dimColor(), 15), null, null, null);
+                chips[i].setCompoundDrawables(methodIcon(i, dimColor(), 18), null, null, null);
             }
         }
     }
@@ -3415,8 +5623,8 @@ public class MainActivity extends Activity {
             lp.height = 0;
             row.setLayoutParams(lp);
             ValueAnimator va = ValueAnimator.ofInt(0, target);
-            va.setDuration(230);
-            va.setInterpolator(new DecelerateInterpolator());
+            va.setDuration(240);
+            va.setInterpolator(ENTER);
             va.addUpdateListener(a -> {
                 lp.height = (Integer) a.getAnimatedValue();
                 row.setLayoutParams(lp);
@@ -3430,14 +5638,14 @@ public class MainActivity extends Activity {
             });
             row.setTag(va);
             va.start();
-            row.animate().alpha(1f).setDuration(200).start();
+            row.animate().alpha(1f).setDuration(240).setInterpolator(ENTER).start();
         } else {
             final int startH = row.getHeight();
             if (startH == 0) { row.setVisibility(View.GONE); return; }
             final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) row.getLayoutParams();
             ValueAnimator va = ValueAnimator.ofInt(startH, 0);
-            va.setDuration(200);
-            va.setInterpolator(new DecelerateInterpolator());
+            va.setDuration(240);
+            va.setInterpolator(EXIT);
             va.addUpdateListener(a -> {
                 lp.height = (Integer) a.getAnimatedValue();
                 row.setLayoutParams(lp);
@@ -3453,36 +5661,76 @@ public class MainActivity extends Activity {
             });
             row.setTag(va);
             va.start();
-            row.animate().alpha(0f).setDuration(160).start();
+            row.animate().alpha(0f).setDuration(180).setInterpolator(EXIT).start();
         }
     }
 
     // ---------- 三级窗口：日期 / 删除确认 / 菜单 / 提醒 ----------
     private void openDatePicker(final String title, final int[] ymd, final Runnable onPicked) {
+        openDatePicker(title, ymd, onPicked, false);
+    }
+
+    private void openDatePicker(final String title, final int[] ymd,
+                                final Runnable onPicked, boolean allowFuture) {
         if (guarded("datePicker")) return;
+        // 三行选择（年/月/日各一行点开菜单）：系统 DatePicker 在部分机型
+        // 无视 spinner 设置渲染英文蓝头日历，与 app 语言不一致，故不用。
+        final int[] sel = {ymd[0], ymd[1], ymd[2]};
+        final int curYear = Calendar.getInstance().get(Calendar.YEAR);
+        final int maxYear = allowFuture ? curYear + 30 : curYear; // 保修可未来 30 年
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setGravity(Gravity.CENTER_HORIZONTAL);
-        final DatePicker picker = new DatePicker(this);
-        picker.setCalendarViewShown(false);
-        picker.setSpinnersShown(true);
-        Calendar max = Calendar.getInstance();
-        picker.setMaxDate(max.getTimeInMillis());
-        Calendar min = Calendar.getInstance();
-        min.set(1970, 0, 1);
-        picker.setMinDate(min.getTimeInMillis());
-        picker.init(ymd[0], ymd[1] - 1, ymd[2], null);
-        body.addView(picker, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView cancelBtn = glassBtn("取消", dimColor());
+        final TextView[] valueViews = new TextView[3];
+        final String[] partNames = {"年", "月", "日"};
+        final Runnable refreshValues = () -> {
+            sel[2] = Math.min(sel[2], Logic.daysInMonth(sel[0], sel[1]));
+            valueViews[0].setText(sel[0] + " 年");
+            valueViews[1].setText(sel[1] + " 月");
+            valueViews[2].setText(sel[2] + " 日");
+        };
+        for (int i = 0; i < 3; i++) {
+            final int part = i;
+            if (i > 0) body.addView(hairline(0));
+            LinearLayout r = new LinearLayout(this);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            r.setMinimumHeight(dp(56));
+            r.setBackground(ripple(solid(Color.TRANSPARENT, 0)));
+            TextView label = tv(partNames[i], 13, dimColor(), false);
+            r.addView(label, lp(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView value = tv("", 16, textColor(), false);
+            valueViews[i] = value;
+            r.addView(value, weighted());
+            r.addView(tv("▾", 13, dimColor(), false),
+                    lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            r.setOnClickListener(v -> {
+                if (guarded("datePart" + title + part)) return;
+                final int from = part == 0 ? 1970 : 1;
+                final int to = part == 0 ? maxYear
+                        : part == 1 ? 12 : Logic.daysInMonth(sel[0], sel[1]);
+                String[] options = new String[to - from + 1];
+                for (int k = 0; k < options.length; k++) {
+                    options[k] = (from + k) + " " + partNames[part];
+                }
+                showChoiceMenu(title + " · " + partNames[part], options,
+                        sel[part] - from, idx -> {
+                            sel[part] = from + idx;
+                            refreshValues.run();
+                        });
+            });
+            body.addView(r, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        }
+        refreshValues.run();
+        TextView cancelBtn = secondaryBtn("取消", textColor());
         TextView okBtn = primaryBtn("确定");
         final Layer[] holder = new Layer[1];
         CappedLayout panel = sheetSkeleton(title, body, footerPair(cancelBtn, okBtn), holder);
         holder[0] = pushLayer(panel, true, null);
         cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
         okBtn.setOnClickListener(v -> {
-            int y = picker.getYear(), m = picker.getMonth() + 1, d = picker.getDayOfMonth();
-            if (Logic.epochDay(y, m, d) > todayEpochDay()) {
+            int y = sel[0], m = sel[1], d = sel[2];
+            if (!allowFuture && Logic.epochDay(y, m, d) > todayEpochDay()) {
                 toast(title + "不能是未来");
                 return;
             }
@@ -3506,27 +5754,37 @@ public class MainActivity extends Activity {
         if (guarded("confirm" + title)) return;
         CappedLayout panel = new CappedLayout();
         panel.maxFraction = 0.86f;
-        panel.setBackground(glass(28, dark ? 240 : 245));
+        panel.setBackground(surface(28, cardColor()));
         panel.setElevation(dp(18));
         roundOutline(panel, 28);
-        panel.setPadding(dp(24), dp(22), dp(24), dp(20));
-        TextView t = tv(title, 19, textColor(), true);
+        panel.setPadding(dp(24), dp(24), dp(24), dp(24));
+        TextView t = tv(title, 16, textColor(), true);
         panel.addView(t);
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
-        TextView m = tv(msg, 15, dimColor(), false);
-        m.setLineSpacing(dp(3), 1f);
+        TextView m = tv(msg, 16, textColor(), false);
+        m.setLineSpacing(dp(4), 1.15f);
         scroll.addView(m, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams scp = lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
         scp.weight = 1;
-        scp.topMargin = dp(10);
+        scp.topMargin = dp(12);
         panel.addView(scroll, scp);
-        TextView cancelBtn = glassBtn(cancelText, dimColor());
-        TextView okBtn = destructive ? glassBtn(okText, danger()) : primaryBtn(okText);
-        LinearLayout footer = footerPair(cancelBtn, okBtn);
-        footer.setPadding(0, dp(18), 0, 0);
-        panel.addView(footer, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView cancelBtn = secondaryBtn(cancelText, textColor());
+        // 危险确认：次按钮 + danger 字（不做红底），靠颜色与位置区分
+        TextView okBtn = destructive ? secondaryBtn(okText, danger()) : primaryBtn(okText);
+        if (onConfirm == null) {
+            // 纯信息提示：只有一个知道了按钮
+            LinearLayout.LayoutParams okp = lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+            okp.topMargin = dp(24);
+            panel.addView(okBtn, okp);
+        } else {
+            LinearLayout footer = footerPair(cancelBtn, okBtn);
+            LinearLayout.LayoutParams fp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            fp.topMargin = dp(24);
+            panel.addView(footer, fp);
+        }
         final Layer layer = pushLayer(panel, false, null);
         cancelBtn.setOnClickListener(v -> closeLayer(layer));
         okBtn.setOnClickListener(v -> {
@@ -3541,7 +5799,7 @@ public class MainActivity extends Activity {
         confirmDialog(title, msg, "知道了", "关闭", null);
     }
 
-    /** 单选菜单（三级）：排序/筛选/状态共用，当前项高亮+对勾。 */
+    /** 菜单弹层（长按/排序/筛选共用）：行 + 发丝线，选中 ✓ accent，删除 danger。 */
     private void showChoiceMenu(String title, String[] options, int current,
                                 final java.util.function.IntConsumer onPick) {
         LinearLayout body = new LinearLayout(this);
@@ -3549,35 +5807,40 @@ public class MainActivity extends Activity {
         final Layer[] holder = new Layer[1];
         for (int i = 0; i < options.length; i++) {
             final int idx = i;
+            if (i > 0) body.addView(hairline(0));
             LinearLayout r = new LinearLayout(this);
             r.setOrientation(LinearLayout.HORIZONTAL);
             r.setGravity(Gravity.CENTER_VERTICAL);
-            r.setPadding(dp(16), dp(15), dp(16), dp(15));
-            r.setMinimumHeight(dp(52));
-            r.setBackground(ripple(surface(18, idx == current
-                    ? (dark ? 0xFF1D2A3D : 0xFFE3EEFD) : (dark ? 0xFF26262E : 0xFFF5F5F7))));
-            TextView name = tv(options[i], 16, idx == current ? accentText() : textColor(),
-                    idx == current);
+            r.setMinimumHeight(dp(56));
+            r.setBackground(ripple(solid(Color.TRANSPARENT, 0)));
+            boolean destructive = "删除".equals(options[i]);
+            TextView name = tv(options[i], 16,
+                    destructive ? danger() : textColor(), idx == current);
             r.addView(name, weighted());
-            if (idx == current) r.addView(tv("✓", 17, accentText(), true),
+            if (idx == current) r.addView(tv("✓", 16, accentText(), true),
                     lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            applyPress(r);
             r.setOnClickListener(v -> {
                 closeLayer(holder[0]);
                 onPick.accept(idx);
             });
-            body.addView(r, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 10));
+            body.addView(r, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
         }
-        TextView cancelBtn = glassBtn("取消", dimColor());
-        CappedLayout panel = sheetSkeleton(title, body, cancelBtn, holder);
+        TextView cancelBtn = secondaryBtn("取消", textColor());
+        CappedLayout panel = sheetSkeleton(title, body, cancelBtn, holder, MascotView.PEEK);
         holder[0] = pushLayer(panel, true, null);
         cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
+        // 长菜单（年份）打开即滚到当前项附近，不让用户从 1970 往下找
+        if (current > 6 && panel.getChildCount() > 2
+                && panel.getChildAt(2) instanceof ScrollView) {
+            final ScrollView menuScroll = (ScrollView) panel.getChildAt(2);
+            menuScroll.post(() -> menuScroll.scrollTo(0,
+                    Math.max(0, current * dp(57) - dp(168))));
+        }
     }
 
     private void openSortFilterMenu() {
         if (guarded("sortFilterMenu")) return;
-        final boolean isSort = tab == 0;
+        final boolean isSort = tab == TAB_ITEMS;
         showChoiceMenu(isSort ? "排序方式" : "按注册方式筛选",
                 isSort ? SORT_NAMES : FILTER_NAMES, isSort ? sortMode : filterMode, idx -> {
                     if (isSort) sortMode = idx; else filterMode = idx;
@@ -3600,23 +5863,24 @@ public class MainActivity extends Activity {
         if (guarded("backupMenu")) return;
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        TextView info = tv("备份包含全部物品、账号（含密码）和照片，导出文件用你设置的"
-                + "备份密码加密（PBKDF2 + AES-GCM），没有明文导出。导入会覆盖当前全部数据，"
-                + "覆盖前会先让你确认。", 14, dimColor(), false);
-        info.setLineSpacing(dp(3), 1f);
+        MascotView backupMascot = new MascotView(this, MascotView.BOX);
+        LinearLayout.LayoutParams bmp = lp(dp(104), dp(104));
+        bmp.gravity = Gravity.CENTER_HORIZONTAL;
+        body.addView(backupMascot, bmp);
+        TextView info = tv("包含全部物品、账号（含密码）和照片，导出文件用备份密码加密。"
+                + "导入会覆盖当前数据，覆盖前会确认。", 13, dimColor(), false);
+        info.setLineSpacing(dp(4), 1.15f);
         body.addView(info, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 2, 2, 2, 16));
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 20));
         TextView exportBtn = primaryBtn("导出加密备份");
         exportBtn.setOnClickListener(v -> startExport());
-        body.addView(exportBtn, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 12));
-        TextView importBtn = glassBtn("导入备份", accentText());
+        body.addView(exportBtn, lpM(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), 0, 0, 0, 12));
+        TextView importBtn = secondaryBtn("导入备份", textColor());
         importBtn.setOnClickListener(v -> startImport());
-        body.addView(importBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView cancelBtn = glassBtn("取消", dimColor());
+        body.addView(importBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        TextView cancelBtn = secondaryBtn("取消", textColor());
         final Layer[] holder = new Layer[1];
-        CappedLayout panel = sheetSkeleton("备份", body, cancelBtn, holder);
+        CappedLayout panel = sheetSkeleton("备份", body, cancelBtn, holder); // 只留正文 BOX，标题行不探头
         holder[0] = pushLayer(panel, true, null);
         cancelBtn.setOnClickListener(v -> closeLayer(holder[0]));
     }
@@ -3627,10 +5891,10 @@ public class MainActivity extends Activity {
                                   final java.util.function.Consumer<char[]> onOk) {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        TextView info = tv(hint, 14, dimColor(), false);
-        info.setLineSpacing(dp(3), 1f);
+        TextView info = tv(hint, 13, dimColor(), false);
+        info.setLineSpacing(dp(4), 1.15f);
         body.addView(info, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 2, 2, 2, 12));
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0, 0, 0, 16));
         final EditText passIn = input("备份密码（至少 " + minLen + " 位）",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 128);
         passIn.setSingleLine(true);
@@ -3642,9 +5906,9 @@ public class MainActivity extends Activity {
         if (confirmIn != null) {
             confirmIn.setSingleLine(true);
             body.addView(confirmIn, lpM(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 10, 0, 0));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0));
         }
-        TextView cancelBtn = glassBtn("取消", dimColor());
+        TextView cancelBtn = secondaryBtn("取消", textColor());
         TextView okBtn = primaryBtn(okText);
         final Layer[] holder = new Layer[1];
         CappedLayout panel = sheetSkeleton(title, body, footerPair(cancelBtn, okBtn), holder);
@@ -3683,6 +5947,10 @@ public class MainActivity extends Activity {
                         c.createdAt = it.createdAt; c.retired = it.retired;
                         c.retireYear = it.retireYear; c.retireMonth = it.retireMonth;
                         c.retireDay = it.retireDay; c.retireReason = it.retireReason;
+                        c.resaleValue = it.resaleValue;
+                        c.warrantyYear = it.warrantyYear;
+                        c.warrantyMonth = it.warrantyMonth;
+                        c.warrantyDay = it.warrantyDay;
                         snapItems.add(c);
                     }
                     final List<Store.Account> snapAccounts = new ArrayList<>();
@@ -3692,7 +5960,7 @@ public class MainActivity extends Activity {
                         c.identifierLists = ac.copyIdentifierLists();
                         c.passwordEnc = ac.passwordEnc; c.website = ac.website;
                         c.note = ac.note; c.createdAt = ac.createdAt;
-                        c.icon = ac.icon;
+                        c.icon = ac.icon; c.pinned = ac.pinned;
                         snapAccounts.add(c);
                     }
                     new Thread(() -> {
@@ -3830,7 +6098,20 @@ public class MainActivity extends Activity {
                 String json = Logic.decryptBackup(enc, pass, iterations);
                 final Store.BackupData data = Store.parseBackupJson(json);
                 runOnUiThread(() -> {
-                    String msg = "备份里有 " + data.items.size() + " 件物品、"
+                    String when = "";
+                    if (data.exportedAt > 0
+                            && data.exportedAt < System.currentTimeMillis()
+                                    + 86400000L) {
+                        Calendar ec = Calendar.getInstance();
+                        ec.setTimeInMillis(data.exportedAt);
+                        when = "备份导出于 " + ec.get(Calendar.YEAR) + "年"
+                                + (ec.get(Calendar.MONTH) + 1) + "月"
+                                + ec.get(Calendar.DAY_OF_MONTH) + "日 "
+                                + String.format(Locale.US, "%02d:%02d",
+                                        ec.get(Calendar.HOUR_OF_DAY),
+                                        ec.get(Calendar.MINUTE)) + "。\n";
+                    }
+                    String msg = when + "备份里有 " + data.items.size() + " 件物品、"
                             + data.accounts.size() + " 个账号、" + data.photos.size() + " 张照片"
                             + (data.skipped > 0 ? "（另有 " + data.skipped + " 条不合法记录将被跳过）" : "")
                             + "。\n\n导入将覆盖当前全部数据（"
@@ -3857,9 +6138,10 @@ public class MainActivity extends Activity {
         LinearLayout progress = new LinearLayout(this);
         progress.setOrientation(LinearLayout.VERTICAL);
         progress.setGravity(Gravity.CENTER);
-        progress.setPadding(dp(28), dp(30), dp(28), dp(30));
-        progress.setBackground(glass(28, dark ? 235 : 242));
-        progress.setElevation(dp(16));
+        progress.setPadding(dp(24), dp(32), dp(24), dp(32));
+        progress.setBackground(surface(16, cardColor()));
+        progress.setElevation(dp(18));
+        roundOutline(progress, 16);
         TextView progressText = tv("正在导入，请稍候…\n导入完成前请不要关闭应用",
                 16, textColor(), true);
         progressText.setGravity(Gravity.CENTER);

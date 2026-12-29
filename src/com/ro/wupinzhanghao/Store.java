@@ -37,6 +37,8 @@ public final class Store {
         public boolean retired;            // 已退役（卖掉/坏了/送人）：日均冻结在退役日
         public int retireYear, retireMonth, retireDay; // 退役日期，retired 时有效
         public String retireReason = "";   // 卖掉/坏了/送人/其他
+        public double resaleValue;         // 转手价（退役时可选填，0=未填）
+        public int warrantyYear, warrantyMonth, warrantyDay; // 保修到期日，0=未设置
 
         public long purchaseEpochDay() { return Logic.epochDay(year, month, day); }
         public long retireEpochDay() { return Logic.epochDay(retireYear, retireMonth, retireDay); }
@@ -46,7 +48,17 @@ public final class Store {
                     retired ? retireEpochDay() : todayEpochDay);
         }
         public double daily(long todayEpochDay) {
+            // 退役且填了转手价：按净成本摊（价值−转手价）；否则毛摊销
+            if (retired && resaleValue > 0) {
+                return Logic.netDailyValue(value, resaleValue, heldDays(todayEpochDay));
+            }
             return Logic.dailyValue(value, heldDays(todayEpochDay));
+        }
+        public boolean hasWarranty() {
+            return Logic.isValidDate(warrantyYear, warrantyMonth, warrantyDay);
+        }
+        public long warrantyEpochDay() {
+            return Logic.epochDay(warrantyYear, warrantyMonth, warrantyDay);
         }
     }
 
@@ -81,6 +93,7 @@ public final class Store {
         public String website = "";
         public String note = "";
         public String icon = "";           // 图标库 slug，空=按名称自动匹配/首字母瓷砖
+        public boolean pinned;             // 置顶（列表优先显示）
         public long createdAt = System.currentTimeMillis();
     }
 
@@ -119,6 +132,14 @@ public final class Store {
             it.retireYear = t[0]; it.retireMonth = t[1]; it.retireDay = t[2];
         }
         it.value = Math.round(it.value * 100.0) / 100.0;
+        if (Double.isNaN(it.resaleValue) || Double.isInfinite(it.resaleValue)
+                || it.resaleValue < 0 || it.resaleValue > Logic.MAX_VALUE) {
+            it.resaleValue = 0;
+        }
+        it.resaleValue = Math.round(it.resaleValue * 100.0) / 100.0;
+        if (!Logic.isValidDate(it.warrantyYear, it.warrantyMonth, it.warrantyDay)) {
+            it.warrantyYear = 0; it.warrantyMonth = 0; it.warrantyDay = 0;
+        }
     }
 
     private final File dir;
@@ -278,6 +299,10 @@ public final class Store {
                     it.retireMonth = o.optInt("retireMonth", 0);
                     it.retireDay = o.optInt("retireDay", 0);
                     it.retireReason = o.optString("retireReason", "");
+                    it.resaleValue = o.optDouble("resaleValue", 0);
+                    it.warrantyYear = o.optInt("warrantyYear", 0);
+                    it.warrantyMonth = o.optInt("warrantyMonth", 0);
+                    it.warrantyDay = o.optInt("warrantyDay", 0);
                     if (it.retireReason.length() > 20) it.retireReason = it.retireReason.substring(0, 20);
                     sanitizeItemDates(it);
                     // 退役日期不合法（旧数据/毒数据）则按在用处理，不丢整条
@@ -311,6 +336,7 @@ public final class Store {
                     ac.website = o.optString("website", "");
                     ac.note = o.optString("note", "");
                     ac.icon = IconMatch.sanitizeSlug(o.optString("icon", ""));
+                    ac.pinned = o.optBoolean("pinned", false);
                     ac.createdAt = o.optLong("createdAt", 0);
                     if (ac.appName.length() > 60) ac.appName = ac.appName.substring(0, 60);
                     if (ac.passwordEnc.length() > 4096) ac.passwordEnc = "";
@@ -375,6 +401,10 @@ public final class Store {
                 o.put("retireMonth", it.retireMonth);
                 o.put("retireDay", it.retireDay);
                 o.put("retireReason", it.retireReason);
+                o.put("resaleValue", it.resaleValue);
+                o.put("warrantyYear", it.warrantyYear);
+                o.put("warrantyMonth", it.warrantyMonth);
+                o.put("warrantyDay", it.warrantyDay);
                 ia.put(o);
             }
             root.put("items", ia);
@@ -388,6 +418,7 @@ public final class Store {
                 o.put("website", ac.website);
                 o.put("note", ac.note);
                 o.put("icon", ac.icon == null ? "" : ac.icon);
+                o.put("pinned", ac.pinned);
                 o.put("createdAt", ac.createdAt);
                 aa.put(o);
             }
@@ -476,6 +507,7 @@ public final class Store {
         public final List<String> plainPasswords = new ArrayList<>(); // 与 accounts 一一对应
         public final java.util.Map<String, String> photos = new java.util.HashMap<>(); // 文件名 -> Base64
         public int skipped;
+        public long exportedAt; // 备份导出时间（导入确认时显示，分清新旧备份）
     }
 
     /**
@@ -501,6 +533,10 @@ public final class Store {
             o.put("retired", it.retired);
             o.put("retireYear", it.retireYear); o.put("retireMonth", it.retireMonth);
             o.put("retireDay", it.retireDay); o.put("retireReason", it.retireReason);
+            o.put("resaleValue", it.resaleValue);
+            o.put("warrantyYear", it.warrantyYear);
+            o.put("warrantyMonth", it.warrantyMonth);
+            o.put("warrantyDay", it.warrantyDay);
             ia.put(o);
         }
         root.put("items", ia);
@@ -514,6 +550,7 @@ public final class Store {
                     ? plainPasswords.get(i) : "");
             o.put("website", ac.website); o.put("note", ac.note);
             o.put("icon", ac.icon == null ? "" : ac.icon);
+            o.put("pinned", ac.pinned);
             o.put("createdAt", ac.createdAt);
             aa.put(o);
         }
@@ -533,6 +570,7 @@ public final class Store {
             throw new IllegalArgumentException("不是简账备份文件");
         }
         BackupData out = new BackupData();
+        out.exportedAt = root.optLong("exportedAt", 0);
         java.util.Set<String> seenIds = new java.util.HashSet<>();
         JSONArray ia = root.optJSONArray("items");
         if (ia != null) {
@@ -555,6 +593,10 @@ public final class Store {
                 it.retireMonth = o.optInt("retireMonth", 0);
                 it.retireDay = o.optInt("retireDay", 0);
                 it.retireReason = o.optString("retireReason", "");
+                it.resaleValue = o.optDouble("resaleValue", 0);
+                it.warrantyYear = o.optInt("warrantyYear", 0);
+                it.warrantyMonth = o.optInt("warrantyMonth", 0);
+                it.warrantyDay = o.optInt("warrantyDay", 0);
                 sanitizeItemDates(it); // 未来日期钳到今天、金额收两位小数
                 if (it.name.isEmpty() || it.name.length() > 60
                         || !Logic.isValidDate(it.year, it.month, it.day)
@@ -588,6 +630,7 @@ public final class Store {
                 ac.website = o.optString("website", "");
                 ac.note = o.optString("note", "");
                 ac.icon = IconMatch.sanitizeSlug(o.optString("icon", ""));
+                ac.pinned = o.optBoolean("pinned", false);
                 ac.createdAt = o.optLong("createdAt", 0);
                 if (ac.appName.isEmpty() || ac.appName.length() > 60
                         || Logic.boundMethodCount(ac.identifierLists) == 0 || pw.length() > 256) {

@@ -322,6 +322,15 @@ public final class Logic {
         return false;
     }
 
+    /** 搜索命中（扩围版）：名称/标识之外，备注与网址也参与匹配。 */
+    public static boolean accountMatches(String appName, List<String>[] identifierLists,
+                                         String note, String website, String q) {
+        if (accountMatches(appName, identifierLists, q)) return true;
+        if (q == null || q.isEmpty()) return true;
+        if (note != null && note.toLowerCase(Locale.ROOT).contains(q)) return true;
+        return website != null && website.toLowerCase(Locale.ROOT).contains(q);
+    }
+
     /** 列表摘要：第一个标识 + 总数（多于一条时「等 N 个」），无标识返回空串。 */
     public static String identifierSummary(List<String>[] identifierLists) {
         String first = "";
@@ -634,6 +643,187 @@ public final class Logic {
             if (head.contains("<svg")) return "SVG";
         }
         return "";
+    }
+
+    // ---------- v1.12 新增纯逻辑 ----------
+    /** epoch day -> {年,月,日}（civil_from_days，与 epochDay 互逆）。 */
+    public static int[] ymdFromEpochDay(long epochDay) {
+        long z = epochDay + 719468;
+        long era = Math.floorDiv(z, 146097);
+        long doe = z - era * 146097;
+        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        long y = yoe + era * 400;
+        long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        long mp = (5 * doy + 2) / 153;
+        long d = doy - (153 * mp + 2) / 5 + 1;
+        long m = mp < 10 ? mp + 3 : mp - 9;
+        if (m <= 2) y++;
+        return new int[]{(int) y, (int) m, (int) d};
+    }
+
+    /** 名称判重：trim + 大小写不敏感（同名账号/物品提醒用）。 */
+    public static boolean sameName(String a, String b) {
+        if (a == null || b == null) return false;
+        String x = a.trim(), y = b.trim();
+        return !x.isEmpty() && x.equalsIgnoreCase(y);
+    }
+
+    /** 未分类显示名。用户手填这个词也按未分类合并，不出两个同名 chip。 */
+    public static final String UNCATEGORIZED = "未分类";
+    /** 未分类筛选哨兵：带控制字符，绝不与用户手填的任何分类名冲突。空串=全部。 */
+    public static final String UNCATEGORIZED_FILTER = "\u0001uncategorized";
+
+    /** 没填分类（空/空白）或手填「未分类」，都算未分类。 */
+    public static boolean isUncategorized(String category) {
+        if (category == null) return true;
+        String t = category.trim();
+        return t.isEmpty() || UNCATEGORIZED.equals(t);
+    }
+
+    /** 分类筛选是否命中：空=全部；哨兵=未分类；其余按 trim 后精确匹配。 */
+    public static boolean categoryFilterMatches(String filter, String category) {
+        if (filter == null || filter.isEmpty()) return true;
+        if (UNCATEGORIZED_FILTER.equals(filter)) return isUncategorized(category);
+        return category != null && filter.equals(category.trim());
+    }
+
+    /** 筛选值转显示名（哨兵不直接示人）。 */
+    public static String categoryFilterLabel(String filter) {
+        if (filter == null || filter.isEmpty()) return "全部分类";
+        if (UNCATEGORIZED_FILTER.equals(filter)) return UNCATEGORIZED;
+        return filter;
+    }
+
+    /** 常用分类（表单一键选）：日常分类体系顶层 13 类，见 CategoryLib。 */
+    public static final String[] COMMON_CATEGORIES = CategoryLib.CATEGORIES;
+
+    /** 表单分类选项：已有自定义优先（频次序），常用分类补齐去重。 */
+    public static List<String> categoryOptions(List<String> existing) {
+        List<String> out = distinctCategories(existing);
+        for (String c : COMMON_CATEGORIES) if (!out.contains(c)) out.add(c);
+        return out;
+    }
+
+    /** 按物品名称建议分类（关键词库数百词、最长命中胜出）；无命中返回空串。
+     *  只供点选，绝不静默改数据。 */
+    public static String suggestCategory(String name) {
+        return CategoryLib.suggest(name);
+    }
+
+    /** 已有分类汇总：去空、按出现次数降序、同频按名称序（分类 chips 用，防碎片化）。
+     *  手填「未分类」不进汇总，它与空分类合并走未分类筛选。 */
+    public static List<String> distinctCategories(List<String> categories) {
+        java.util.Map<String, Integer> freq = new java.util.LinkedHashMap<>();
+        if (categories != null) {
+            for (String c : categories) {
+                if (c == null) continue;
+                String t = c.trim();
+                if (!t.isEmpty() && !UNCATEGORIZED.equals(t)) {
+                    freq.put(t, freq.containsKey(t) ? freq.get(t) + 1 : 1);
+                }
+            }
+        }
+        List<String> out = new ArrayList<>(freq.keySet());
+        java.util.Collections.sort(out, (a, b) -> {
+            int d = freq.get(b) - freq.get(a);
+            return d != 0 ? d : a.compareTo(b);
+        });
+        return out;
+    }
+
+    /** 搜索命中的第一条标识原文（卡片摘要优先展示它，让命中可见）；无命中返回空串。 */
+    public static String matchedIdentifier(List<String>[] identifierLists, String q) {
+        if (q == null || q.isEmpty() || identifierLists == null) return "";
+        for (int i = 0; i < identifierLists.length; i++) {
+            List<String> list = identifierLists[i];
+            if (list == null) continue;
+            String nq = normalizeIdentifier(i, q);
+            for (String s : list) {
+                if (s == null) continue;
+                if (s.toLowerCase(Locale.ROOT).contains(q)) return s;
+                if (!nq.isEmpty() && normalizeIdentifier(i, s).contains(nq)) return s;
+            }
+        }
+        return "";
+    }
+
+    /** 日均里程碑阶梯：当前日均高于哪档，下一档就是哪档；已 ≤0.5 返回 0（无下一档）。 */
+    public static double nextDailyTarget(double daily) {
+        double[] targets = {100, 50, 20, 10, 5, 2, 1, 0.5};
+        for (double t : targets) if (daily > t) return t;
+        return 0;
+    }
+
+    /** 还需再持有多少天，日均（总价÷持有天数）降到 target 或以下；已达标返回 0。 */
+    public static long daysToDailyTarget(double totalValue, long heldDays, double target) {
+        if (target <= 0 || totalValue <= 0) return 0;
+        long need = (long) Math.ceil(totalValue / target - 1e-9);
+        long left = need - Math.max(1, heldDays);
+        return left < 0 ? 0 : left;
+    }
+
+    /** 退役净日均：(购买价值 − 转手价) ÷ 持有天数；转手价高于原价时为负（净赚）。 */
+    public static double netDailyValue(double value, double resaleValue, long heldDays) {
+        if (heldDays < 1) heldDays = 1;
+        return (value - Math.max(0, resaleValue)) / heldDays;
+    }
+
+    /** 转手价校验：空=0 合法；非法/负数/过大返回错误文案。raw 已 parseMoney，NaN 表示非法。 */
+    public static String validateResale(boolean empty, double resale) {
+        if (empty) return null;
+        if (Double.isNaN(resale)) return "转手价填得不对";
+        if (resale < 0) return "转手价不能是负数";
+        if (resale > MAX_VALUE) return "转手价太大了";
+        if (Math.abs(resale * 100 - Math.round(resale * 100)) > 0.001) {
+            return "转手价最多两位小数";
+        }
+        return null;
+    }
+
+    /** 保修剩余天数：正数=还剩，0=今天到期，负数=已过期天数。 */
+    public static long warrantyDaysLeft(long warrantyEpochDay, long todayEpochDay) {
+        return warrantyEpochDay - todayEpochDay;
+    }
+
+    private static final String PW_LOWER = "abcdefghjkmnpqrstuvwxyz";
+    private static final String PW_UPPER = "ABCDEFGHJKMNPQRSTUVWXYZ";
+    private static final String PW_DIGITS = "23456789";
+    private static final String PW_SYMBOLS = "!@#$%^&*()-_=+";
+
+    /** 生成强密码：至少各含一个小写/大写/数字/符号，避开易混字符（l/I/1/O/0）。 */
+    public static String generatePassword(int length, java.security.SecureRandom rnd) {
+        if (length < 8) length = 8;
+        String all = PW_LOWER + PW_UPPER + PW_DIGITS + PW_SYMBOLS;
+        char[] out = new char[length];
+        out[0] = PW_LOWER.charAt(rnd.nextInt(PW_LOWER.length()));
+        out[1] = PW_UPPER.charAt(rnd.nextInt(PW_UPPER.length()));
+        out[2] = PW_DIGITS.charAt(rnd.nextInt(PW_DIGITS.length()));
+        out[3] = PW_SYMBOLS.charAt(rnd.nextInt(PW_SYMBOLS.length()));
+        for (int i = 4; i < length; i++) out[i] = all.charAt(rnd.nextInt(all.length()));
+        for (int i = length - 1; i > 0; i--) {
+            int j = rnd.nextInt(i + 1);
+            char t = out[i]; out[i] = out[j]; out[j] = t;
+        }
+        return new String(out);
+    }
+
+    /** 弱密码提醒（不拦截保存）：返回原因或 null。空密码不提醒（可选字段）。 */
+    public static String passwordWeakness(String pw) {
+        if (pw == null || pw.isEmpty()) return null;
+        if (pw.length() < 8) return "密码不到 8 位，容易被猜到";
+        boolean digit = false, letter = false, other = false;
+        for (int i = 0; i < pw.length(); i++) {
+            char c = pw.charAt(i);
+            if (Character.isDigit(c)) digit = true;
+            else if (Character.isLetter(c)) letter = true;
+            else other = true;
+        }
+        if (digit && !letter && !other) return "密码是纯数字，容易被猜到";
+        if (letter && !digit && !other) return "密码是纯字母，建议加数字或符号";
+        boolean same = true;
+        for (int i = 1; i < pw.length(); i++) if (pw.charAt(i) != pw.charAt(0)) same = false;
+        if (same) return "密码全是同一个字符，太容易猜了";
+        return null;
     }
 
     /** 备份内照片文件名安全化：只取文件名且只允许字母数字点下划线横线。 */

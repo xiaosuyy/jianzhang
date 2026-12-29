@@ -1,4 +1,5 @@
 import com.ro.wupinzhanghao.Logic;
+import com.ro.wupinzhanghao.CategoryLib;
 import com.ro.wupinzhanghao.IconMatch;
 
 import java.time.LocalDate;
@@ -498,6 +499,142 @@ public class LogicTest {
                 "search normalized phone hits +86 stored");
         ok(!Logic.accountMatches("支付宝", plus86, "1390013"),
                 "search normalized phone miss");
+
+        // ---- v1.12 新增 ----
+        int[][] rt = {{1970,1,1},{2024,2,29},{2026,12,29},{2100,3,1},{2000,2,29}};
+        for (int[] d : rt) {
+            int[] back = Logic.ymdFromEpochDay(Logic.epochDay(d[0], d[1], d[2]));
+            ok(back[0] == d[0] && back[1] == d[1] && back[2] == d[2],
+                    "ymd roundtrip " + d[0] + "-" + d[1] + "-" + d[2]);
+        }
+        ok(Logic.sameName(" 支付宝 ", "支付宝"), "sameName trim");
+        ok(Logic.sameName("GitHub", "github"), "sameName case");
+        ok(!Logic.sameName("", ""), "sameName empty false");
+        ok(!Logic.sameName("淘宝", "天猫"), "sameName diff");
+        eq(Logic.distinctCategories(java.util.Arrays.asList(
+                "数码", "家居", "数码", "", " 数码 ", "交通", "家居")).toString(),
+                "[数码, 家居, 交通]", "distinctCategories freq order");
+        eq(Logic.distinctCategories(null).size(), 0, "distinctCategories null");
+        // 未分类：空/空白/手填「未分类」合并，哨兵不与手填名冲突
+        ok(Logic.isUncategorized(""), "uncat empty");
+        ok(Logic.isUncategorized("  "), "uncat blank");
+        ok(Logic.isUncategorized(null), "uncat null");
+        ok(Logic.isUncategorized("未分类"), "uncat literal merged");
+        ok(!Logic.isUncategorized("数码电子"), "uncat named false");
+        ok(Logic.categoryFilterMatches("", "数码电子"), "filter all matches named");
+        ok(Logic.categoryFilterMatches("", ""), "filter all matches empty");
+        ok(Logic.categoryFilterMatches(Logic.UNCATEGORIZED_FILTER, ""), "filter uncat empty");
+        ok(Logic.categoryFilterMatches(Logic.UNCATEGORIZED_FILTER, " 未分类 "),
+                "filter uncat literal");
+        ok(!Logic.categoryFilterMatches(Logic.UNCATEGORIZED_FILTER, "家居家具"),
+                "filter uncat rejects named");
+        ok(!Logic.categoryFilterMatches("未分类", ""),
+                "literal filter name does not match empty category");
+        ok(Logic.categoryFilterMatches("数码电子", " 数码电子 "), "filter named trim");
+        eq(Logic.categoryFilterLabel(Logic.UNCATEGORIZED_FILTER), "未分类", "uncat label");
+        eq(Logic.categoryFilterLabel(""), "全部分类", "all label");
+        eq(Logic.distinctCategories(java.util.Arrays.asList(
+                "未分类", "", "数码电子", "未分类")).toString(),
+                "[数码电子]", "distinct excludes literal uncat");
+        // 分类体系与关键词库
+        eq(CategoryLib.CATEGORIES.length, 13, "13 top categories");
+        ok(CategoryLib.keywordCount() >= 800,
+                "keyword library large: " + CategoryLib.keywordCount());
+        eq(Logic.categoryOptions(java.util.Arrays.asList("我的收藏", "数码电子")).get(0),
+                "我的收藏", "categoryOptions existing first");
+        ok(Logic.categoryOptions(java.util.Arrays.asList("数码电子"))
+                .contains("个护清洁"), "categoryOptions common filled");
+        eq(Logic.categoryOptions(java.util.Arrays.asList("数码电子", "数码电子"))
+                .stream().filter("数码电子"::equals).count(), 1L,
+                "categoryOptions dedupe");
+        // 每类抽样命中
+        eq(Logic.suggestCategory("牙刷"), "个护清洁", "suggest toothbrush");
+        eq(Logic.suggestCategory("电动牙刷"), "个护清洁", "suggest electric toothbrush");
+        eq(Logic.suggestCategory("蓝牙耳机"), "数码电子", "suggest earbuds");
+        eq(Logic.suggestCategory("苹果手机"), "数码电子", "suggest phone");
+        eq(Logic.suggestCategory("iPhone 16"), "数码电子", "suggest iphone");
+        eq(Logic.suggestCategory("洗衣机"), "家用电器", "suggest washer");
+        eq(Logic.suggestCategory("冰箱"), "家用电器", "suggest fridge");
+        eq(Logic.suggestCategory("沙发"), "家居家具", "suggest sofa");
+        eq(Logic.suggestCategory("双人床"), "家居家具", "suggest bed");
+        eq(Logic.suggestCategory("纸巾"), "生活日用", "suggest tissue");
+        eq(Logic.suggestCategory("保温杯"), "生活日用", "suggest cup");
+        eq(Logic.suggestCategory("洗发水"), "个护清洁", "suggest shampoo");
+        eq(Logic.suggestCategory("毛巾"), "个护清洁", "suggest towel");
+        eq(Logic.suggestCategory("电饭煲"), "厨房用品", "suggest rice cooker");
+        eq(Logic.suggestCategory("菜刀"), "厨房用品", "suggest knife");
+        eq(Logic.suggestCategory("运动鞋"), "服饰鞋包", "suggest shoes");
+        eq(Logic.suggestCategory("羽绒服"), "服饰鞋包", "suggest coat");
+        eq(Logic.suggestCategory("瑜伽垫"), "运动户外", "suggest yoga mat");
+        eq(Logic.suggestCategory("帐篷"), "运动户外", "suggest tent");
+        eq(Logic.suggestCategory("行李箱"), "出行交通", "suggest suitcase");
+        eq(Logic.suggestCategory("电动车"), "出行交通", "suggest ebike");
+        eq(Logic.suggestCategory("自行车"), "出行交通", "suggest bike");
+        eq(Logic.suggestCategory("打印机"), "办公学习", "suggest printer");
+        eq(Logic.suggestCategory("钢笔"), "办公学习", "suggest pen");
+        eq(Logic.suggestCategory("体温计"), "健康医疗", "suggest thermometer");
+        eq(Logic.suggestCategory("猫粮"), "母婴宠物", "suggest cat food");
+        eq(Logic.suggestCategory("尿不湿"), "母婴宠物", "suggest diaper");
+        eq(Logic.suggestCategory("吉他"), "娱乐收藏", "suggest guitar");
+        eq(Logic.suggestCategory("黑胶唱片"), "娱乐收藏", "suggest vinyl");
+        // 冲突：长词优先
+        eq(Logic.suggestCategory("办公椅"), "办公学习", "conflict office chair");
+        eq(Logic.suggestCategory("婴儿床"), "母婴宠物", "conflict baby bed");
+        eq(Logic.suggestCategory("儿童水杯"), "母婴宠物", "conflict kids cup");
+        eq(Logic.suggestCategory("笔记本电脑"), "数码电子", "conflict laptop");
+        eq(Logic.suggestCategory("记事本"), "办公学习", "conflict notebook paper");
+        eq(Logic.suggestCategory("登山鞋"), "运动户外", "conflict hiking shoes");
+        eq(Logic.suggestCategory("双肩包"), "服饰鞋包", "conflict backpack");
+        eq(Logic.suggestCategory("书包"), "办公学习", "conflict school bag");
+        eq(Logic.suggestCategory(""), "", "suggest empty");
+        eq(Logic.suggestCategory("不存在的东西xyz"), "", "suggest miss");
+        eq(Logic.suggestCategory(null), "", "suggest null");
+        @SuppressWarnings("unchecked")
+        java.util.List<String>[] hitLists = new java.util.List[]{
+                java.util.Arrays.asList("123456"),
+                java.util.Arrays.asList("+86 138 0013 8000"), null, null};
+        eq(Logic.matchedIdentifier(hitLists, "1380013"), "+86 138 0013 8000",
+                "matchedIdentifier normalized hit shows stored");
+        eq(Logic.matchedIdentifier(hitLists, "999"), "", "matchedIdentifier miss");
+        ok(Logic.accountMatches("支付宝", hitLists, "注册于2019年", "", "2019"),
+                "account search note hit");
+        ok(Logic.accountMatches("支付宝", hitLists, "", "example.com", "example"),
+                "account search website hit");
+        eq(Logic.nextDailyTarget(150.0), 100.0, "milestone 150->100");
+        eq(Logic.nextDailyTarget(100.0), 50.0, "milestone 100->50");
+        eq(Logic.nextDailyTarget(3.2), 2.0, "milestone 3.2->2");
+        eq(Logic.nextDailyTarget(1.0), 0.5, "milestone 1->0.5");
+        eq(Logic.nextDailyTarget(0.5), 0.0, "milestone done");
+        eq(Logic.daysToDailyTarget(365, 100, 1.0), 265L, "days to 1/day");
+        eq(Logic.daysToDailyTarget(365, 365, 1.0), 0L, "already 1/day");
+        eq(Logic.daysToDailyTarget(1000, 10, 5.0), 190L, "days to 5/day");
+        ok(Math.abs(Logic.netDailyValue(1000, 400, 100) - 6.0) < 1e-9, "net daily");
+        ok(Logic.netDailyValue(1000, 1200, 100) < 0, "net daily profit negative");
+        eq(Logic.validateResale(true, Double.NaN), null, "resale empty ok");
+        ok(Logic.validateResale(false, -1) != null, "resale negative rejected");
+        ok(Logic.validateResale(false, 10.005) != null, "resale 3 decimals rejected");
+        eq(Logic.validateResale(false, 500), null, "resale ok");
+        eq(Logic.warrantyDaysLeft(today + 30, today), 30L, "warranty left");
+        eq(Logic.warrantyDaysLeft(today - 5, today), -5L, "warranty expired");
+        java.security.SecureRandom rnd = new java.security.SecureRandom();
+        for (int i = 0; i < 200; i++) {
+            String pw = Logic.generatePassword(16, rnd);
+            boolean lo = false, up = false, di = false, sy = false;
+            for (char c : pw.toCharArray()) {
+                if (Character.isLowerCase(c)) lo = true;
+                else if (Character.isUpperCase(c)) up = true;
+                else if (Character.isDigit(c)) di = true;
+                else sy = true;
+            }
+            ok(pw.length() == 16 && lo && up && di && sy, "generated password classes");
+            ok(Logic.passwordWeakness(pw) == null, "generated password not weak");
+        }
+        ok(Logic.passwordWeakness("abc123") != null, "weak short");
+        ok(Logic.passwordWeakness("12345678") != null, "weak digits");
+        ok(Logic.passwordWeakness("abcdefgh") != null, "weak letters");
+        ok(Logic.passwordWeakness("aaaaaaaa") != null, "weak same char");
+        eq(Logic.passwordWeakness(""), null, "empty password no warning");
+        eq(Logic.passwordWeakness("aB3!xY9z"), null, "strong password ok");
 
         System.out.println(fail == 0 ? "PASS " + n + " tests" : "FAILED " + fail + "/" + n);
         if (fail > 0) System.exit(1);
