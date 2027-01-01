@@ -97,8 +97,29 @@ public final class Store {
         public long createdAt = System.currentTimeMillis();
     }
 
+    /** 每日任务定义（长期存在，每天出现在今日列表）。 */
+    public static final class Task {
+        public String id = UUID.randomUUID().toString();
+        public String title = "";
+        public String note = "";
+        public long createdAt = System.currentTimeMillis();
+    }
+
+    /** 一次打卡记录。taskTitle 为打卡时快照，任务删除后历史仍显示原标题。 */
+    public static final class Checkin {
+        public String id = UUID.randomUUID().toString();
+        public String taskId = "";
+        public String taskTitle = "";
+        public long epochDay;      // 打卡所属日（跨天重置判定）
+        public long timeMillis;    // 打卡时刻
+        public String text = "";
+        public final List<String> photos = new ArrayList<>(); // photos/ 文件名，最多3
+    }
+
     public final List<Item> items = new ArrayList<>();
     public final List<Account> accounts = new ArrayList<>();
+    public final List<Task> tasks = new ArrayList<>();
+    public final List<Checkin> checkins = new ArrayList<>();
     /** 加载时主文件损坏、已从备份恢复（或两者都坏）时为真，UI 要明确提示用户。 */
     public boolean recoveredFromBackup;
     public boolean dataLost;
@@ -237,10 +258,102 @@ public final class Store {
         o.put("identifiers", legacy);
     }
 
+    // ---------- 记事解析/写入（加载与备份共用，毒数据逐条清洗） ----------
+    static List<Task> parseTasks(JSONArray ta, java.util.Set<String> seenIds, int[] skipped) {
+        List<Task> out = new ArrayList<>();
+        if (ta == null) return out;
+        for (int i = 0; i < ta.length(); i++) {
+            if (out.size() >= 1000) { if (skipped != null) skipped[0]++; continue; }
+            JSONObject o = ta.optJSONObject(i);
+            if (o == null) { if (skipped != null) skipped[0]++; continue; }
+            Task t = new Task();
+            t.id = o.optString("id", t.id);
+            t.title = o.optString("title", "").trim();
+            t.note = o.optString("note", "");
+            t.createdAt = o.optLong("createdAt", 0);
+            if (t.title.isEmpty() || t.title.length() > 60) {
+                if (skipped != null) skipped[0]++; continue;
+            }
+            if (t.note.length() > 500) t.note = t.note.substring(0, 500);
+            if (t.id.isEmpty() || !seenIds.add(t.id)) t.id = UUID.randomUUID().toString();
+            seenIds.add(t.id);
+            out.add(t);
+        }
+        return out;
+    }
+
+    static List<Checkin> parseCheckins(JSONArray ca, java.util.Set<String> seenIds, int[] skipped) {
+        List<Checkin> out = new ArrayList<>();
+        if (ca == null) return out;
+        int[] t = todayYmd();
+        long today = Logic.epochDay(t[0], t[1], t[2]);
+        for (int i = 0; i < ca.length(); i++) {
+            if (out.size() >= 20000) { if (skipped != null) skipped[0]++; continue; }
+            JSONObject o = ca.optJSONObject(i);
+            if (o == null) { if (skipped != null) skipped[0]++; continue; }
+            Checkin c = new Checkin();
+            c.id = o.optString("id", c.id);
+            c.taskId = o.optString("taskId", "");
+            c.taskTitle = o.optString("taskTitle", "").trim();
+            c.epochDay = o.optLong("epochDay", Long.MIN_VALUE);
+            c.timeMillis = o.optLong("timeMillis", 0);
+            c.text = Logic.cleanCheckinText(o.optString("text", ""));
+            List<String> names = new ArrayList<>();
+            JSONArray pa = o.optJSONArray("photos");
+            if (pa != null) {
+                for (int j = 0; j < pa.length() && j < 20; j++) {
+                    Object v = pa.opt(j);
+                    if (v instanceof String) names.add((String) v);
+                }
+            }
+            c.photos.addAll(Logic.cleanCheckinPhotos(names));
+            // 日期不合法/未来日期的打卡丢弃（毒数据），标题缺失用占位不丢记录
+            if (c.epochDay == Long.MIN_VALUE || c.epochDay > today
+                    || c.epochDay < Logic.epochDay(1970, 1, 1)) {
+                if (skipped != null) skipped[0]++; continue;
+            }
+            if (c.taskTitle.isEmpty()) c.taskTitle = "每日任务";
+            if (c.taskTitle.length() > 60) c.taskTitle = c.taskTitle.substring(0, 60);
+            if (c.timeMillis < 0) c.timeMillis = 0;
+            if (c.id.isEmpty() || !seenIds.add(c.id)) c.id = UUID.randomUUID().toString();
+            seenIds.add(c.id);
+            out.add(c);
+        }
+        return out;
+    }
+
+    static JSONArray tasksToJson(List<Task> list) throws Exception {
+        JSONArray arr = new JSONArray();
+        for (Task t : list) {
+            JSONObject o = new JSONObject();
+            o.put("id", t.id); o.put("title", t.title); o.put("note", t.note);
+            o.put("createdAt", t.createdAt);
+            arr.put(o);
+        }
+        return arr;
+    }
+
+    static JSONArray checkinsToJson(List<Checkin> list) throws Exception {
+        JSONArray arr = new JSONArray();
+        for (Checkin c : list) {
+            JSONObject o = new JSONObject();
+            o.put("id", c.id); o.put("taskId", c.taskId);
+            o.put("taskTitle", c.taskTitle); o.put("epochDay", c.epochDay);
+            o.put("timeMillis", c.timeMillis); o.put("text", c.text);
+            JSONArray pa = new JSONArray();
+            for (String name : Logic.cleanCheckinPhotos(c.photos)) pa.put(name);
+            o.put("photos", pa);
+            arr.put(o);
+        }
+        return arr;
+    }
+
     // ---------- 加载：主文件 -> 备份 -> 空（不崩、不造假数据） ----------
     public void load() {
         items.clear();
         accounts.clear();
+        tasks.clear();
+        checkins.clear();
         recoveredFromBackup = false;
         dataLost = false;
         legacyPlaintext = false;
@@ -349,8 +462,12 @@ public final class Store {
                     }
                 }
             }
+            List<Task> newTasks = parseTasks(root.optJSONArray("tasks"), seenIds, null);
+            List<Checkin> newCheckins = parseCheckins(root.optJSONArray("checkins"), seenIds, null);
             items.clear(); items.addAll(newItems);
             accounts.clear(); accounts.addAll(newAccounts);
+            tasks.clear(); tasks.addAll(newTasks);
+            checkins.clear(); checkins.addAll(newCheckins);
             return true;
         } catch (Exception e) {
             return false;
@@ -423,6 +540,8 @@ public final class Store {
                 aa.put(o);
             }
             root.put("accounts", aa);
+            root.put("tasks", tasksToJson(tasks));
+            root.put("checkins", checkinsToJson(checkins));
 
             // 整库加密落盘：账号标识/密码/备注/网址与物品数据全部在信封内，
             // 其他 App 即使拿到文件也读不了。加密失败直接返回 false，绝不降级明文。
@@ -504,6 +623,8 @@ public final class Store {
     public static final class BackupData {
         public final List<Item> items = new ArrayList<>();
         public final List<Account> accounts = new ArrayList<>();
+        public final List<Task> tasks = new ArrayList<>();
+        public final List<Checkin> checkins = new ArrayList<>();
         public final List<String> plainPasswords = new ArrayList<>(); // 与 accounts 一一对应
         public final java.util.Map<String, String> photos = new java.util.HashMap<>(); // 文件名 -> Base64
         public int skipped;
@@ -518,10 +639,19 @@ public final class Store {
     public String exportBackupJson(List<Item> exportItems, List<Account> exportAccounts,
                                    List<String> plainPasswords,
                                    java.util.Map<String, String> photoBase64) throws Exception {
+        return exportBackupJson(exportItems, exportAccounts, plainPasswords, photoBase64,
+                new ArrayList<>(), new ArrayList<>());
+    }
+
+    public String exportBackupJson(List<Item> exportItems, List<Account> exportAccounts,
+                                   List<String> plainPasswords,
+                                   java.util.Map<String, String> photoBase64,
+                                   List<Task> exportTasks,
+                                   List<Checkin> exportCheckins) throws Exception {
         JSONObject root = new JSONObject();
         root.put("app", "简账");
         root.put("format", "jianzhang-backup");
-        root.put("version", 2); // v2=多条标识；旧版导入只读 identifiers 首条
+        root.put("version", 3); // v3=记事任务/打卡；旧备份无此字段导入兼容
         root.put("exportedAt", System.currentTimeMillis());
         JSONArray ia = new JSONArray();
         for (Item it : exportItems) {
@@ -555,6 +685,8 @@ public final class Store {
             aa.put(o);
         }
         root.put("accounts", aa);
+        root.put("tasks", tasksToJson(exportTasks));
+        root.put("checkins", checkinsToJson(exportCheckins));
         JSONObject ph = new JSONObject();
         for (java.util.Map.Entry<String, String> e : photoBase64.entrySet()) {
             ph.put(e.getKey(), e.getValue());
@@ -644,6 +776,11 @@ public final class Store {
                 out.plainPasswords.add(pw);
             }
         }
+        // 记事（旧备份无此字段 -> 空列表，不报错）
+        int[] skippedBox = {out.skipped};
+        out.tasks.addAll(parseTasks(root.optJSONArray("tasks"), seenIds, skippedBox));
+        out.checkins.addAll(parseCheckins(root.optJSONArray("checkins"), seenIds, skippedBox));
+        out.skipped = skippedBox[0];
         JSONObject ph = root.optJSONObject("photos");
         if (ph != null) {
             java.util.Iterator<String> keys = ph.keys();
@@ -655,8 +792,8 @@ public final class Store {
                 // 单张上限约 56MB、总量上限约 160MB、张数上限 1000：
                 // 超限丢弃该照片不丢整份备份，也防毒备份把内存撑爆
                 if (!safe.isEmpty() && !b64.isEmpty() && b64.length() <= 56 * 1024 * 1024
-                        && out.photos.size() < 1000
-                        && totalB64 + b64.length() <= 160L * 1024 * 1024) {
+                        && out.photos.size() < 3000
+                        && totalB64 + b64.length() <= 240L * 1024 * 1024) {
                     out.photos.put(safe, b64);
                     totalB64 += b64.length();
                 }

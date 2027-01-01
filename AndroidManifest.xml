@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ro.wupinzhanghao"
-    android:versionCode="20"
-    android:versionName="1.19">
+    android:versionCode="32"
+    android:versionName="1.31">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
-    <!-- 纯本地应用：不声明任何权限，尤其没有 INTERNET -->
+    <!-- 仅为六一云盘 WebDAV 云同步声明 INTERNET；未登录时本地功能不联网 -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="简账"

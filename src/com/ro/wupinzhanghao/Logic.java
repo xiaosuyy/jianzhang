@@ -835,4 +835,88 @@ public final class Logic {
         if (!base.matches("[A-Za-z0-9._-]+") || base.contains("..")) return "";
         return base;
     }
+
+    // ---------- v1.23 记事纯逻辑 ----------
+    /** 任务标题校验：必填、去空白后 1..60 字。返回错误或 null。 */
+    public static String validateTaskTitle(String title) {
+        if (title == null || title.trim().isEmpty()) return "任务标题不能为空";
+        if (title.trim().length() > 60) return "任务标题太长了（最多 60 字）";
+        return null;
+    }
+    /** 今日完成百分比 0..100；无任务为 0；done 超界钳制。 */
+    public static int checkinPercent(int done, int total) {
+        if (total <= 0) return 0;
+        int d = Math.max(0, Math.min(done, total));
+        return (int) Math.round(d * 100.0 / total);
+    }
+    /** 打卡是否属于某天（跨天重置判定：只认 epochDay 相等）。 */
+    public static boolean isCheckinOnDay(long checkinEpochDay, long dayEpochDay) {
+        return checkinEpochDay == dayEpochDay;
+    }
+    /** 历史分组日期头：今天/昨天/月日（跨年带年）。 */
+    public static String checkinDayLabel(long epochDay, long todayEpochDay) {
+        if (epochDay == todayEpochDay) return "今天";
+        if (epochDay == todayEpochDay - 1) return "昨天";
+        int[] ymd = ymdFromEpochDay(epochDay);
+        int[] t = ymdFromEpochDay(todayEpochDay);
+        if (ymd[0] == t[0]) return ymd[1] + "月" + ymd[2] + "日";
+        return ymd[0] + "年" + ymd[1] + "月" + ymd[2] + "日";
+    }
+    /** 历史分组键排序：日期倒序，同日时间倒序。返回负数 a 在前。 */
+    public static int compareCheckinDesc(long dayA, long timeA, long dayB, long timeB) {
+        if (dayA != dayB) return dayA > dayB ? -1 : 1;
+        if (timeA != timeB) return timeA > timeB ? -1 : 1;
+        return 0;
+    }
+    /** 打卡文字清洗：去首尾空白、截 1000 字、null 变空。 */
+    public static String cleanCheckinText(String text) {
+        if (text == null) return "";
+        String t = text.trim();
+        return t.length() > 1000 ? t.substring(0, 1000) : t;
+    }
+    // ---------- v1.24 记事日历纯逻辑 ----------
+    /** 星期（周一=0 … 周日=6）。1970-01-01 为周四。 */
+    public static int weekdayMonFirst(long epochDay) {
+        return (int) Math.floorMod(epochDay + 3, 7);
+    }
+    public static String weekdayName(long epochDay) {
+        return new String[]{"周一", "周二", "周三", "周四", "周五", "周六", "周日"}[weekdayMonFirst(epochDay)];
+    }
+    /** 月历 42 格（6 行×7 列，周一开头）：首格为含 1 日那周的周一。 */
+    public static long[] calendarCells(int year, int month) {
+        long first = epochDay(year, month, 1);
+        long start = first - weekdayMonFirst(first);
+        long[] cells = new long[42];
+        for (int i = 0; i < 42; i++) cells[i] = start + i;
+        return cells;
+    }
+    /** 月份平移（跨年自动进退），返回 {年,月}。 */
+    public static int[] shiftMonth(int year, int month, int delta) {
+        int idx = year * 12 + (month - 1) + delta;
+        return new int[]{Math.floorDiv(idx, 12), Math.floorMod(idx, 12) + 1};
+    }
+    /** 日历标记：0 无记录 1 部分完成（灰点） 2 全部完成（实心点）。
+     *  total 为当天应打卡任务数；无任务但有记录按全部完成。 */
+    public static int calendarMark(int done, int total) {
+        if (done <= 0) return 0;
+        if (total <= 0 || done >= total) return 2;
+        return 1;
+    }
+    /** 当天事件弹层标题：如「12月31日 周四」，跨年带年。 */
+    public static String calendarDayTitle(long epochDay, long todayEpochDay) {
+        int[] ymd = ymdFromEpochDay(epochDay);
+        int[] t = ymdFromEpochDay(todayEpochDay);
+        String base = ymd[1] + "月" + ymd[2] + "日 " + weekdayName(epochDay);
+        return ymd[0] == t[0] ? base : ymd[0] + "年" + base;
+    }
+    /** 打卡照片名清洗：安全名、去空去重、最多 3 张。 */
+    public static java.util.List<String> cleanCheckinPhotos(java.util.List<String> names) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (names == null) return out;
+        for (String n : names) {
+            String safe = safePhotoName(n);
+            if (!safe.isEmpty() && !out.contains(safe) && out.size() < 3) out.add(safe);
+        }
+        return out;
+    }
 }

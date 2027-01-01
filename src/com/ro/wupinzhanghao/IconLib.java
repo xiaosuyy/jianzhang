@@ -244,7 +244,7 @@ public final class IconLib {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(brand);
             rect.set(0, 0, w, h);
-            float radius = 16f * density * Math.min(w, h) / (58f * density);
+            float radius = 18.5f * density * Math.min(w, h) / (58f * density); // 44dp tile -> r14
             canvas.drawRoundRect(rect, radius, radius, paint);
             // 发丝描边：纯白/纯黑品牌瓷砖在白卡/深色卡上也有边界，不悬空
             double lum = (0.299 * Color.red(brand) + 0.587 * Color.green(brand)

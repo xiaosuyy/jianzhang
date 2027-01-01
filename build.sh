@@ -31,7 +31,7 @@ echo "[5/6] zipalign"
 $BT/zipalign -f 4 build/unsigned.apk build/aligned.apk
 echo "[6/6] sign"
 $BT/apksigner sign --ks $KS --ks-key-alias wupinzhanghao --ks-pass pass:$KS_PASS --key-pass pass:$KS_PASS \
-  --out 简账-Android-v1.19.apk build/aligned.apk
-$BT/apksigner verify -v 简账-Android-v1.19.apk
+  --out 简账-Android-v1.31.apk build/aligned.apk
+$BT/apksigner verify -v 简账-Android-v1.31.apk
 echo "BUILD OK"
 ls -la *.apk
